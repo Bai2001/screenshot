@@ -1,0 +1,30 @@
+[package]
+name = "snap-pin"
+version = "0.1.0"
+description = "SnapPin 截图贴图工具"
+edition = "2024"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-store = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+xcap = "0.9"
+image = "0.25"
+base64 = "0.23"
+uuid = { version = "1", features = ["v4"] }
+arboard = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+oar-ocr = { version = "0.11", features = ["auto-download"] }
+
+# 开发构建也把「依赖」编译到 opt-level 2：整屏图的 PNG 编码、ONNX 前处理这类
+# 计算密集型代码在 opt-level 0 下慢一个数量级（表现为按热键后遮罩几秒才出现）。
+# 只作用于依赖，本 crate 自身仍是 opt-level 0，增量编译速度不受影响。
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,1277 @@
+<script setup lang="ts">
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { save } from "@tauri-apps/plugin-dialog";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
+
+import ColorLoupe from "../components/ColorLoupe.vue";
+import OcrTextLayer from "../components/OcrTextLayer.vue";
+import ToolBar from "../components/ToolBar.vue";
+import TranslatePanel from "../components/TranslatePanel.vue";
+import {
+  COLOR_PRESETS,
+  WIDTH_PRESETS,
+  createStroke,
+  drawStrokes,
+  textFontSize,
+  type Stroke,
+  type Tool,
+} from "../lib/annotate";
+import {
+  COLOR_FORMAT_STORAGE_KEY,
+  formatColor,
+  nextColorFormat,
+  normalizeColorFormat,
+  sampleRgbaPixel,
+  type ColorFormat,
+  type RgbColor,
+} from "../lib/color";
+import {
+  clampRectBounds,
+  findWindowAtPoint,
+  intersectRect,
+  normalizeRect,
+  placeToolbarNearSelection,
+  pointInRect,
+  type PhysRect,
+} from "../lib/geometry";
+import {
+  DEFAULT_HOTKEYS,
+  isCtrlCShortcut,
+  loadHotkeysFromStore,
+  matchesShortcut,
+  type HotkeySettings,
+} from "../lib/hotkeys";
+import {
+  api,
+  currentLabel,
+  screenshotFileName,
+  type CaptureAction,
+  type CaptureClear,
+  type CaptureReveal,
+  type CaptureSelectionSync,
+  type CaptureStart,
+  type MonitorRect,
+  type OcrLine,
+  type TranslateResult,
+} from "../lib/ipc";
+import { normalizeTheme, resolveEffectiveTheme } from "../lib/theme";
+import { toast, toastError } from "../lib/toast";
+
+const label = currentLabel();
+const monitor = label.replace(/^capture-/, "");
+let unlisten: UnlistenFn | undefined;
+/** 已接受的最大抓屏序号：丢弃迟到的旧会话事件（连按热键会并发多轮抓屏）。 */
+let lastSeq = 0;
+
+const overlayEl = ref<HTMLDivElement | null>(null);
+const frozenCanvasEl = ref<HTMLCanvasElement | null>(null);
+const canvasEl = ref<HTMLCanvasElement | null>(null);
+const textInputEl = ref<HTMLInputElement | null>(null);
+
+const phys = ref({ width: 0, height: 0 });
+const monitorOrigin = ref({ x: 0, y: 0 });
+const monitors = ref<MonitorRect[]>([]);
+const windows = ref<PhysRect[]>([]);
+const dpr = ref(window.devicePixelRatio || 1);
+const revealed = ref(false);
+
+const selection = ref<PhysRect | null>(null);
+const hoverRect = ref<PhysRect | null>(null);
+const hotkeys = ref<HotkeySettings>({ ...DEFAULT_HOTKEYS });
+const selectionOwner = ref(monitor);
+const selectionDragging = ref(false);
+const strokes = ref<Stroke[]>([]);
+const redoStack = ref<Stroke[]>([]);
+const tool = ref<Tool>("rect");
+const color = ref(COLOR_PRESETS[0] ?? "#FF3B30");
+const width = ref(WIDTH_PRESETS[1] ?? 4);
+
+let syncRaf = 0;
+let pendingSync: CaptureSelectionSync | null = null;
+let frozenPixels: Uint8ClampedArray | null = null;
+let frozenWidth = 0;
+let frozenHeight = 0;
+
+function loadColorFormat(): ColorFormat {
+  try {
+    return normalizeColorFormat(localStorage.getItem(COLOR_FORMAT_STORAGE_KEY));
+  } catch {
+    return "hex";
+  }
+}
+
+const colorFormat = ref<ColorFormat>(loadColorFormat());
+const picker = ref<{
+  localX: number;
+  localY: number;
+  clientX: number;
+  clientY: number;
+  color: RgbColor;
+} | null>(null);
+
+const drag = shallowRef<{
+  start: { x: number; y: number };
+  stroke: Stroke | null;
+  mode: "select" | "draw";
+  candidate?: PhysRect | null;
+  moved?: boolean;
+} | null>(null);
+const textInput = ref<{ x: number; y: number; value: string } | null>(null);
+
+const ocrLines = ref<OcrLine[]>([]);
+const ocrBusy = ref(false);
+const ocrVisible = ref(true);
+const translating = ref(false);
+const translation = ref<TranslateResult | null>(null);
+const translateOpen = ref(false);
+const busy = ref(false);
+
+const dprOf = (): number => (dpr.value > 0 ? dpr.value : 1);
+
+const localMonitorRect = computed<PhysRect>(() => ({
+  x: monitorOrigin.value.x,
+  y: monitorOrigin.value.y,
+  w: phys.value.width,
+  h: phys.value.height,
+}));
+
+const desktopBounds = computed<PhysRect>(() => {
+  if (monitors.value.length === 0) return localMonitorRect.value;
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (const m of monitors.value) {
+    minX = Math.min(minX, m.x);
+    minY = Math.min(minY, m.y);
+    maxX = Math.max(maxX, m.x + m.w);
+    maxY = Math.max(maxY, m.y + m.h);
+  }
+  return { x: minX, y: minY, w: Math.max(0, maxX - minX), h: Math.max(0, maxY - minY) };
+});
+
+function monitorRect(m: MonitorRect): PhysRect {
+  return { x: m.x, y: m.y, w: m.w, h: m.h };
+}
+
+function monitorForPoint(x: number, y: number): MonitorRect | undefined {
+  return monitors.value.find((m) => x >= m.x && x < m.x + m.w && y >= m.y && y < m.y + m.h);
+}
+
+const localSelection = computed<PhysRect | null>(() => {
+  const sel = selection.value;
+  if (!sel || sel.w <= 0 || sel.h <= 0) return null;
+  return intersectRect(sel, localMonitorRect.value);
+});
+
+const localHoverRect = computed<PhysRect | null>(() => {
+  const hover = hoverRect.value;
+  if (!hover || selection.value) return null;
+  return intersectRect(hover, localMonitorRect.value);
+});
+
+const activeLocalRect = computed(() => localSelection.value ?? localHoverRect.value);
+
+function sameRect(a: PhysRect | null, b: PhysRect | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
+}
+
+const ocrOrigin = computed<PhysRect | null>(() => {
+  const sel = selection.value;
+  if (!sel) return null;
+  return {
+    x: sel.x - monitorOrigin.value.x,
+    y: sel.y - monitorOrigin.value.y,
+    w: sel.w,
+    h: sel.h,
+  };
+});
+
+const toolbarMonitor = computed<string | null>(() => {
+  const sel = selection.value;
+  if (!sel || sel.w <= 0 || sel.h <= 0) return null;
+  if (monitors.value.length <= 1) return monitor;
+  // 优先把工具条放在选区右下角所在屏；若落在异形拼接盲区，依次回退到左下角、当前操作屏或任意相交屏。
+  const br = monitorForPoint(sel.x + sel.w - 1, sel.y + sel.h - 1);
+  if (br) return br.monitor;
+  const bl = monitorForPoint(sel.x, sel.y + sel.h - 1);
+  if (bl) return bl.monitor;
+  const ownerHit = monitors.value.find(
+    (m) => m.monitor === selectionOwner.value && intersectRect(sel, monitorRect(m)) !== null,
+  );
+  if (ownerHit) return ownerHit.monitor;
+  const anyHit = monitors.value.find((m) => intersectRect(sel, monitorRect(m)) !== null);
+  return anyHit?.monitor ?? selectionOwner.value;
+});
+
+const showToolbar = computed(() =>
+  Boolean(
+    selection.value &&
+    selection.value.w > 0 &&
+    selection.value.h > 0 &&
+    !selectionDragging.value &&
+    drag.value?.mode !== "select" &&
+    toolbarMonitor.value === monitor,
+  ),
+);
+
+const showColorLoupe = computed(() =>
+  Boolean(
+    picker.value &&
+    revealed.value &&
+    !busy.value &&
+    !textInput.value &&
+    (!selection.value || drag.value?.mode === "select"),
+  ),
+);
+
+const loupeViewSize = computed(() => ({
+  width: overlayEl.value?.clientWidth || window.innerWidth || phys.value.width / dprOf(),
+  height: overlayEl.value?.clientHeight || window.innerHeight || phys.value.height / dprOf(),
+}));
+
+const imageStyle = computed(() => ({
+  width: `${phys.value.width / dprOf()}px`,
+  height: `${phys.value.height / dprOf()}px`,
+}));
+
+const toolbarPlacement = computed(() => {
+  const local = localSelection.value;
+  const sel = selection.value;
+  if (!local || !sel) return null;
+  const d = dprOf();
+  const viewW = overlayEl.value?.clientWidth || window.innerWidth;
+  const viewH = overlayEl.value?.clientHeight || window.innerHeight;
+  return placeToolbarNearSelection({
+    local: {
+      x: (local.x - monitorOrigin.value.x) / d,
+      y: (local.y - monitorOrigin.value.y) / d,
+      w: local.w / d,
+      h: local.h / d,
+    },
+    selectionStartsLeftOfView: sel.x < monitorOrigin.value.x,
+    viewW,
+    viewH,
+  });
+});
+
+const toolbarStyle = computed(() => {
+  const pos = toolbarPlacement.value;
+  if (!pos) return {};
+  return {
+    left: `${pos.left}px`,
+    top: `${pos.top}px`,
+    transform: pos.anchorBottom ? "translateY(-100%)" : "none",
+  };
+});
+
+const translateAnchor = computed(() => {
+  const local = localSelection.value;
+  const pos = toolbarPlacement.value;
+  if (!local || !pos) return null;
+  const d = dprOf();
+  return {
+    x: (local.x - monitorOrigin.value.x) / d,
+    y: (local.y - monitorOrigin.value.y) / d,
+    w: local.w / d,
+    h: local.h / d,
+    toolbarBelow: pos.placement === "below",
+  };
+});
+
+const textInputStyle = computed(() => {
+  const input = textInput.value;
+  if (!input) return {};
+  const d = dprOf();
+  return {
+    left: `${(input.x - monitorOrigin.value.x) / d - 5}px`,
+    top: `${(input.y - monitorOrigin.value.y) / d - 3}px`,
+    fontSize: `${textFontSize(width.value, d) / d}px`,
+    color: color.value,
+  };
+});
+
+function redraw(): void {
+  const canvas = canvasEl.value;
+  const ctx = canvas?.getContext("2d");
+  if (!canvas || !ctx) return;
+  const sel = selection.value;
+  const activeRect = sel ?? hoverRect.value;
+  const activeLocal = activeLocalRect.value;
+  if (!activeRect || !activeLocal) {
+    // 当前屏未被选区或悬停窗口覆盖时不分配全屏 2D 画布，仅靠 CSS dim-idle 遮罩显示暗底。
+    if (canvas.width !== 0 || canvas.height !== 0) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+    return;
+  }
+  const { width: w, height: h } = phys.value;
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  ctx.clearRect(0, 0, w, h);
+
+  const ox = monitorOrigin.value.x;
+  const oy = monitorOrigin.value.y;
+  const lx = activeRect.x - ox;
+  const ly = activeRect.y - oy;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, w, h);
+  ctx.rect(lx, ly, activeRect.w, activeRect.h);
+  ctx.fillStyle = "rgba(0, 0, 0, 0.35)";
+  ctx.fill("evenodd");
+  ctx.restore();
+
+  if (sel) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(lx, ly, sel.w, sel.h);
+    ctx.clip();
+    ctx.translate(-ox, -oy);
+    drawStrokes(ctx, strokes.value, frozenCanvasEl.value, monitorOrigin.value);
+    ctx.restore();
+  }
+
+  // 使用完整桌面矩形减去本屏原点绘制外框：落在跨屏接缝处的内部边自动位于画布外，天然无接缝线。
+  ctx.save();
+  ctx.strokeStyle = "#2F80ED";
+  ctx.lineWidth = sel ? Math.max(1, Math.round(dprOf())) : Math.max(2, Math.round(2 * dprOf()));
+  ctx.strokeRect(lx + 0.5, ly + 0.5, Math.max(0, activeRect.w - 1), Math.max(0, activeRect.h - 1));
+  ctx.restore();
+
+  const topLeftMon = monitorForPoint(activeRect.x, activeRect.y);
+  const showSizeLabel = !sel
+    ? true
+    : topLeftMon
+      ? topLeftMon.monitor === monitor
+      : selectionOwner.value === monitor;
+  if (!showSizeLabel) return;
+
+  const d = dprOf();
+  const text = `${Math.round(activeRect.w)} × ${Math.round(activeRect.h)}`;
+  const fontSize = Math.round(13 * d);
+  ctx.save();
+  ctx.font = `${fontSize}px "Microsoft YaHei", sans-serif`;
+  const padX = Math.round(8 * d);
+  const boxW = ctx.measureText(text).width + padX * 2;
+  const boxH = Math.round(fontSize * 1.7);
+  const gap = Math.round(6 * d);
+  const boxX = Math.max(0, Math.min(w - boxW, lx));
+  const boxY = Math.max(0, ly - boxH - gap >= 0 ? ly - boxH - gap : ly + gap);
+  const effectiveTheme = resolveEffectiveTheme(
+    normalizeTheme(document.documentElement.dataset.theme),
+    window.matchMedia("(prefers-color-scheme: dark)").matches,
+  );
+  const labelBg =
+    effectiveTheme === "dark" ? "rgba(20, 22, 26, 0.92)" : "rgba(255, 255, 255, 0.94)";
+  const labelBorder =
+    effectiveTheme === "dark" ? "rgba(255, 255, 255, 0.14)" : "rgba(15, 23, 42, 0.16)";
+  const labelFg = effectiveTheme === "dark" ? "#eef1f6" : "#171a1f";
+  ctx.fillStyle = labelBg;
+  ctx.beginPath();
+  ctx.roundRect(boxX, boxY, boxW, boxH, Math.round(4 * d));
+  ctx.fill();
+  ctx.strokeStyle = labelBorder;
+  ctx.lineWidth = Math.max(1, d);
+  ctx.stroke();
+  ctx.fillStyle = labelFg;
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, boxX + padX, boxY + boxH / 2);
+  ctx.restore();
+}
+
+function resetOcr(): void {
+  ocrLines.value = [];
+  translation.value = null;
+  translateOpen.value = false;
+}
+
+function cancelScheduledSync(): void {
+  if (syncRaf !== 0) {
+    cancelAnimationFrame(syncRaf);
+    syncRaf = 0;
+  }
+  pendingSync = null;
+}
+
+function scheduleSyncSelection(
+  rect: PhysRect | null,
+  dragging: boolean,
+  syncStrokes?: Stroke[],
+): void {
+  if (monitors.value.length <= 1 || lastSeq === 0) return;
+  pendingSync = {
+    seq: lastSeq,
+    owner: monitor,
+    rect,
+    dragging,
+    ...(syncStrokes !== undefined ? { strokes: syncStrokes } : {}),
+  };
+  if (syncRaf !== 0) return;
+  syncRaf = requestAnimationFrame(() => {
+    syncRaf = 0;
+    const next = pendingSync;
+    pendingSync = null;
+    if (next) void api.syncCaptureSelection(next);
+  });
+}
+
+function flushSyncSelection(
+  rect: PhysRect | null,
+  dragging: boolean,
+  syncStrokes?: Stroke[],
+): void {
+  cancelScheduledSync();
+  if (monitors.value.length <= 1 || lastSeq === 0) return;
+  void api.syncCaptureSelection({
+    seq: lastSeq,
+    owner: monitor,
+    rect,
+    dragging,
+    ...(syncStrokes !== undefined ? { strokes: syncStrokes } : {}),
+  });
+}
+
+function toPhysical(event: PointerEvent): { x: number; y: number } {
+  const d = window.devicePixelRatio || 1;
+  dpr.value = d;
+  return {
+    x: monitorOrigin.value.x + event.clientX * d,
+    y: monitorOrigin.value.y + event.clientY * d,
+  };
+}
+
+function capturePointer(pointerId: number): void {
+  try {
+    canvasEl.value?.setPointerCapture(pointerId);
+  } catch {
+    // 忽略合成事件无有效 pointerId 的情况
+  }
+}
+
+function releasePointer(pointerId: number): void {
+  try {
+    if (canvasEl.value?.hasPointerCapture(pointerId)) {
+      canvasEl.value.releasePointerCapture(pointerId);
+    }
+  } catch {
+    // 忽略
+  }
+}
+
+function onPointerDown(event: PointerEvent): void {
+  if (event.button !== 0 || busy.value) return;
+  const point = toPhysical(event);
+
+  if (textInput.value) {
+    event.preventDefault();
+    commitText();
+    return;
+  }
+
+  const sel = selection.value;
+  if (sel && pointInRect(sel, point.x, point.y)) {
+    selectionOwner.value = monitor;
+    if (tool.value === "text") {
+      // 阻止 pointerdown 后续兼容性 mousedown 默认失焦行为，防止输入框刚挂载就 blur 销毁。
+      event.preventDefault();
+      textInput.value = { x: point.x, y: point.y, value: "" };
+      nextTick(() => textInputEl.value?.focus());
+      return;
+    }
+    const stroke = createStroke(tool.value, color.value, width.value, point);
+    drag.value = { start: point, stroke, mode: "draw" };
+    strokes.value = [...strokes.value, stroke];
+    redoStack.value = [];
+    capturePointer(event.pointerId);
+    flushSyncSelection(sel, true, strokes.value);
+    return;
+  }
+
+  strokes.value = [];
+  redoStack.value = [];
+  resetOcr();
+  const hadSelection = Boolean(selection.value);
+  const candidate =
+    hoverRect.value ??
+    findWindowAtPoint(windows.value, monitors.value.map(monitorRect), point.x, point.y);
+  selectionOwner.value = monitor;
+  selectionDragging.value = false;
+  selection.value = null;
+  hoverRect.value = candidate;
+  drag.value = { start: point, stroke: null, mode: "select", candidate, moved: false };
+  capturePointer(event.pointerId);
+  redraw();
+  if (hadSelection) {
+    flushSyncSelection(null, true, []);
+  }
+}
+
+function updatePicker(event: PointerEvent): void {
+  if (!frozenPixels || frozenWidth <= 0 || frozenHeight <= 0) {
+    picker.value = null;
+    return;
+  }
+  const d = window.devicePixelRatio || 1;
+  dpr.value = d;
+  const localX = Math.floor(event.clientX * d);
+  const localY = Math.floor(event.clientY * d);
+  const sampled = sampleRgbaPixel(frozenPixels, frozenWidth, frozenHeight, localX, localY);
+  if (!sampled) {
+    picker.value = null;
+    return;
+  }
+  picker.value = {
+    localX,
+    localY,
+    clientX: event.clientX,
+    clientY: event.clientY,
+    color: sampled,
+  };
+}
+
+function cycleColorFormat(): void {
+  const next = nextColorFormat(colorFormat.value);
+  colorFormat.value = next;
+  try {
+    localStorage.setItem(COLOR_FORMAT_STORAGE_KEY, next);
+  } catch {
+    // 忽略存储权限异常
+  }
+}
+
+function onStorageChange(event: StorageEvent): void {
+  if (event.key === COLOR_FORMAT_STORAGE_KEY) {
+    colorFormat.value = normalizeColorFormat(event.newValue);
+  }
+}
+
+function onPointerMove(event: PointerEvent): void {
+  const point = toPhysical(event);
+  const current = drag.value;
+  if (!current) {
+    if (!selection.value && !busy.value) {
+      updatePicker(event);
+      if (revealed.value && !document.hasFocus()) {
+        void getCurrentWebviewWindow()
+          .setFocus()
+          .catch(() => {});
+      }
+      const hit = findWindowAtPoint(
+        windows.value,
+        monitors.value.map(monitorRect),
+        point.x,
+        point.y,
+      );
+      if (!sameRect(hit, hoverRect.value)) {
+        hoverRect.value = hit;
+        redraw();
+      }
+    }
+    return;
+  }
+
+  if (current.mode === "select") {
+    updatePicker(event);
+    if (!current.moved) {
+      const threshold = Math.max(4, 4 * dprOf());
+      if (
+        Math.abs(point.x - current.start.x) < threshold &&
+        Math.abs(point.y - current.start.y) < threshold
+      ) {
+        return;
+      }
+      current.moved = true;
+      hoverRect.value = null;
+      selectionOwner.value = monitor;
+      selectionDragging.value = true;
+    }
+    selection.value = normalizeRect(current.start.x, current.start.y, point.x, point.y);
+    redraw();
+    scheduleSyncSelection(selection.value, true);
+  } else if (current.stroke) {
+    if (current.stroke.tool === "pen") current.stroke.points.push(point);
+    else current.stroke.points[1] = point;
+    redraw();
+    scheduleSyncSelection(selection.value, true, strokes.value);
+  }
+}
+
+function onPointerLeave(): void {
+  if (!drag.value) {
+    picker.value = null;
+    if (!selection.value && hoverRect.value !== null) {
+      hoverRect.value = null;
+      redraw();
+    }
+  }
+}
+
+function onPointerUp(event?: PointerEvent): void {
+  if (event) releasePointer(event.pointerId);
+  const current = drag.value;
+  drag.value = null;
+  if (!current) return;
+
+  if (current.mode === "select") {
+    if (!current.moved && current.candidate) {
+      const clamped = clampRectBounds(current.candidate, desktopBounds.value);
+      selection.value = clamped.w >= 3 && clamped.h >= 3 ? clamped : null;
+      selectionOwner.value = monitor;
+    } else if (current.moved) {
+      const sel = selection.value;
+      const clamped = sel ? clampRectBounds(sel, desktopBounds.value) : null;
+      if (!clamped || clamped.w < 3 || clamped.h < 3) {
+        selection.value = null;
+      } else {
+        selection.value = clamped;
+      }
+    } else {
+      selection.value = null;
+    }
+    if (selection.value) {
+      picker.value = null;
+    }
+    hoverRect.value = null;
+    selectionDragging.value = false;
+  } else if (current.stroke && current.stroke.tool !== "pen") {
+    const first = current.stroke.points[0];
+    const last = current.stroke.points[current.stroke.points.length - 1];
+    if (first && last && Math.abs(first.x - last.x) < 2 && Math.abs(first.y - last.y) < 2) {
+      strokes.value = strokes.value.slice(0, -1);
+    }
+    selectionDragging.value = false;
+  } else {
+    selectionDragging.value = false;
+  }
+  redraw();
+  flushSyncSelection(selection.value, false, strokes.value);
+}
+
+function commitText(): void {
+  const input = textInput.value;
+  textInput.value = null;
+  if (!input || !input.value.trim()) return;
+  strokes.value = [
+    ...strokes.value,
+    {
+      tool: "text",
+      color: color.value,
+      width: width.value,
+      points: [{ x: input.x, y: input.y }],
+      text: input.value,
+      fontSize: textFontSize(width.value, dprOf()),
+    },
+  ];
+  redoStack.value = [];
+  redraw();
+  flushSyncSelection(selection.value, false, strokes.value);
+}
+
+function undo(): void {
+  const last = strokes.value.pop();
+  if (!last) return;
+  redoStack.value.push(last);
+  redraw();
+  flushSyncSelection(selection.value, false, strokes.value);
+}
+
+function redo(): void {
+  const next = redoStack.value.pop();
+  if (!next) return;
+  strokes.value.push(next);
+  redraw();
+  flushSyncSelection(selection.value, false, strokes.value);
+}
+
+function isCrossMonitor(rect: PhysRect): boolean {
+  let hitCount = 0;
+  for (const m of monitors.value) {
+    if (intersectRect(rect, monitorRect(m)) !== null) {
+      hitCount += 1;
+      if (hitCount > 1) return true;
+    }
+  }
+  return false;
+}
+
+function isWithinLocalMonitor(rect: PhysRect): boolean {
+  const local = localMonitorRect.value;
+  return (
+    rect.x >= local.x &&
+    rect.y >= local.y &&
+    rect.x + rect.w <= local.x + local.w &&
+    rect.y + rect.h <= local.y + local.h
+  );
+}
+
+/** 把选区与标注压平成 PNG base64；跨屏时仅绘制透明标注层，由 Rust 无损拼接原图后叠加。 */
+function flatten(rect: PhysRect, overlayOnly: boolean): string {
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(rect.w));
+  canvas.height = Math.max(1, Math.round(rect.h));
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("无法创建离屏画布");
+  ctx.translate(-rect.x, -rect.y);
+  const frozen = frozenCanvasEl.value;
+  if (!overlayOnly && frozen && frozen.width > 0 && frozen.height > 0) {
+    ctx.drawImage(frozen, monitorOrigin.value.x, monitorOrigin.value.y);
+    drawStrokes(ctx, strokes.value, frozen, monitorOrigin.value);
+  } else {
+    drawStrokes(ctx, strokes.value, null);
+  }
+  return canvas.toDataURL("image/png");
+}
+
+async function finish(action: CaptureAction): Promise<void> {
+  const sel = selection.value;
+  if (!sel || busy.value) return;
+  busy.value = true;
+  try {
+    let savePath: string | undefined;
+    if (action === "save") {
+      const picked = await save({
+        defaultPath: `${screenshotFileName()}.png`,
+        filters: [{ name: "PNG 图片", extensions: ["png"] }],
+      });
+      if (!picked) return;
+      savePath = picked;
+    }
+    const hasStrokes = strokes.value.length > 0;
+    const overlayOnly = hasStrokes && (isCrossMonitor(sel) || !isWithinLocalMonitor(sel));
+    const png = hasStrokes ? flatten(sel, overlayOnly) : "";
+    await api.finishCapture(sel, png, overlayOnly, action, savePath);
+    if (savePath) toast(`已保存：${savePath}`, "success");
+  } catch (error) {
+    toastError(error, "截图处理失败");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function runOcr(): Promise<OcrLine[]> {
+  const sel = selection.value;
+  if (!sel) return [];
+  if (ocrLines.value.length > 0) return ocrLines.value;
+  if (ocrBusy.value) return [];
+  ocrBusy.value = true;
+  try {
+    // 只有引擎尚未就绪（首次含模型下载）才提示，避免每次点 OCR 都弹「下载模型」。
+    // 探测失败（旧构建没这个命令）按「已就绪」处理，不能让 ocrBusy 卡住。
+    const ready = await api.ocrReady().catch(() => true);
+    if (!ready) toast("正在加载 OCR 模型（约 21MB），请稍候…", "info", 4200);
+    const result = await api.ocrRegion(sel);
+    ocrLines.value = result.lines;
+    ocrVisible.value = true;
+    if (result.lines.length === 0) toast("未识别到文字", "info");
+    return result.lines;
+  } catch (error) {
+    toastError(error, "OCR 识别失败");
+    return [];
+  } finally {
+    ocrBusy.value = false;
+  }
+}
+
+async function runTranslate(): Promise<void> {
+  if (translating.value || ocrBusy.value) return;
+  const lines = await runOcr();
+  if (lines.length === 0) return;
+  translating.value = true;
+  try {
+    const text = lines.map((line) => line.text).join("\n");
+    translation.value = await api.translateText(text);
+    translateOpen.value = true;
+  } catch (error) {
+    toastError(error, "翻译失败");
+  } finally {
+    translating.value = false;
+  }
+}
+
+async function copyAllText(): Promise<void> {
+  const text = ocrLines.value.map((line) => line.text).join("\n");
+  try {
+    await api.copyText(text);
+    toast("已复制全部文本", "success");
+  } catch (error) {
+    toastError(error, "复制失败");
+  }
+}
+
+async function ocrAndCopy(): Promise<void> {
+  const sel = selection.value;
+  if (!sel || busy.value || ocrBusy.value) return;
+  busy.value = true;
+  try {
+    if (ocrLines.value.length > 0) {
+      await api.copyText(ocrLines.value.map((line) => line.text).join("\n"));
+      await api.cancelCapture();
+      return;
+    }
+    await api.ocrCopyRegion(sel);
+  } catch (error) {
+    toastError(error, "复制失败");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function cancel(): Promise<void> {
+  try {
+    await api.cancelCapture();
+  } catch (error) {
+    toastError(error, "取消失败");
+  }
+}
+
+async function copyPickedColor(): Promise<void> {
+  const current = picker.value;
+  if (!current || busy.value) return;
+  busy.value = true;
+  try {
+    await api.copyText(formatColor(current.color, colorFormat.value));
+    await api.cancelCapture();
+  } catch (error) {
+    toastError(error, "复制颜色失败");
+  } finally {
+    busy.value = false;
+  }
+}
+
+function onTextKeyDown(event: KeyboardEvent): void {
+  event.stopPropagation();
+  if (event.isComposing || event.keyCode === 229) return;
+  if (event.key === "Enter") {
+    event.preventDefault();
+    commitText();
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    textInput.value = null;
+  }
+}
+
+function onKeyDown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return;
+  const hk = hotkeys.value;
+  if (textInput.value) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      textInput.value = null;
+    }
+    return;
+  }
+  if (matchesShortcut(event, hk.cancel)) {
+    event.preventDefault();
+    void cancel();
+    return;
+  }
+  if (matchesShortcut(event, hk.ocrCopy)) {
+    event.preventDefault();
+    void ocrAndCopy();
+    return;
+  }
+  if (matchesShortcut(event, hk.save)) {
+    event.preventDefault();
+    if (selection.value) void finish("save");
+    return;
+  }
+  if (matchesShortcut(event, hk.copy)) {
+    if (isCtrlCShortcut(hk.copy) && window.getSelection()?.toString()) return;
+    event.preventDefault();
+    if (selection.value) void finish("copy");
+    return;
+  }
+  if (matchesShortcut(event, hk.pin)) {
+    event.preventDefault();
+    if (selection.value) void finish("pin");
+    return;
+  }
+  if (matchesShortcut(event, hk.undo)) {
+    event.preventDefault();
+    undo();
+    return;
+  }
+  if (matchesShortcut(event, hk.redo)) {
+    event.preventDefault();
+    redo();
+    return;
+  }
+  if (showColorLoupe.value && picker.value) {
+    if (
+      event.key === "Alt" &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      !event.repeat
+    ) {
+      event.preventDefault();
+      cycleColorFormat();
+      return;
+    }
+    if (
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      !event.altKey &&
+      (event.code === "KeyC" || event.key.toLowerCase() === "c")
+    ) {
+      event.preventDefault();
+      void copyPickedColor();
+      return;
+    }
+  }
+  // 常用默认兼容键：未绑定给其它动作时保留 Enter 复制与 Ctrl+Shift+Z 重做。
+  if (
+    event.key === "Enter" &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.shiftKey &&
+    !event.altKey
+  ) {
+    event.preventDefault();
+    if (selection.value) void finish("copy");
+    return;
+  }
+  const withCtrl = event.ctrlKey || event.metaKey;
+  if (withCtrl && event.shiftKey && !event.altKey && event.key.toLowerCase() === "z") {
+    event.preventDefault();
+    redo();
+  }
+}
+
+function waitPaintCommit(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    requestAnimationFrame(() => {
+      setTimeout(resolve, 0);
+    });
+  });
+}
+
+/** 新会话开始：在透明活跃态并行拉取原始 RGBA 像素并等 GPU 纹理提交，再回报就绪同帧揭示。 */
+async function beginSession(start: CaptureStart): Promise<void> {
+  // 连按热键会并发多轮抓屏：迟到的旧会话直接忽略，避免覆盖正在进行的新会话。
+  if (start.seq < lastSeq) return;
+  lastSeq = start.seq;
+  cancelScheduledSync();
+  frozenPixels = null;
+  frozenWidth = 0;
+  frozenHeight = 0;
+  picker.value = null;
+  const rawPromise = api.getCaptureRaw(monitor, start.seq);
+  revealed.value = false;
+  overlayEl.value?.classList.remove("revealed");
+  selection.value = null;
+  hoverRect.value = null;
+  selectionOwner.value = monitor;
+  selectionDragging.value = false;
+  strokes.value = [];
+  redoStack.value = [];
+  drag.value = null;
+  textInput.value = null;
+  busy.value = false;
+  resetOcr();
+  phys.value = { width: start.width, height: start.height };
+  monitorOrigin.value = { x: start.originX, y: start.originY };
+  monitors.value = start.monitors;
+  windows.value = start.windows ?? [];
+  dpr.value = window.devicePixelRatio || start.scale || 1;
+  try {
+    const [buffer] = await Promise.all([rawPromise, nextTick()]);
+    if (start.seq !== lastSeq) return;
+    const frozen = frozenCanvasEl.value;
+    const fctx = frozen?.getContext("2d", { alpha: false });
+    const expectedBytes = start.width * start.height * 4;
+    if (frozen && fctx && buffer.byteLength === expectedBytes) {
+      if (frozen.width !== start.width || frozen.height !== start.height) {
+        frozen.width = start.width;
+        frozen.height = start.height;
+      }
+      const pixels = new Uint8ClampedArray(buffer);
+      frozenPixels = pixels;
+      frozenWidth = start.width;
+      frozenHeight = start.height;
+      const imageData = new ImageData(pixels, start.width, start.height);
+      fctx.putImageData(imageData, 0, 0);
+    }
+    redraw();
+    await waitPaintCommit();
+    if (start.seq !== lastSeq) return;
+    await api.overlayReady(label, start.seq);
+  } catch (error) {
+    if (start.seq === lastSeq) toastError(error, "显示截图遮罩失败");
+  }
+}
+
+/** 遮罩隐藏后释放标注画布内存，但保留 frozenCanvasEl GPU 纹理常驻复用。 */
+function releaseMemory(clearSeq: number): void {
+  if (clearSeq < lastSeq) return;
+  cancelScheduledSync();
+  frozenPixels = null;
+  frozenWidth = 0;
+  frozenHeight = 0;
+  picker.value = null;
+  revealed.value = false;
+  overlayEl.value?.classList.remove("revealed");
+  selection.value = null;
+  hoverRect.value = null;
+  windows.value = [];
+  selectionOwner.value = monitor;
+  selectionDragging.value = false;
+  strokes.value = [];
+  redoStack.value = [];
+  drag.value = null;
+  textInput.value = null;
+  busy.value = false;
+  resetOcr();
+  const canvas = canvasEl.value;
+  if (canvas) {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+onMounted(async () => {
+  window.addEventListener("keydown", onKeyDown);
+  window.addEventListener("storage", onStorageChange);
+  void loadHotkeysFromStore().then((loaded) => {
+    hotkeys.value = loaded;
+  });
+  const unlistenHotkeys = await listen<HotkeySettings>("hotkeys-updated", (event) => {
+    hotkeys.value = event.payload;
+  });
+  // 遮罩窗口常驻：Rust 唤醒合成器并派发 capture-start，前端完成 GPU 提交后由 capture-reveal 同帧揭示。
+  // 必须用 WebviewWindow 级监听：全局 listen 会收到发给其它窗口的事件（多屏串图），
+  // 而 Window 级监听注册的是另一种 target，收不到 Rust 发给 webview_window 的事件。
+  const current = getCurrentWebviewWindow();
+  const unlistenStart = await current.listen<CaptureStart>("capture-start", (event) => {
+    void beginSession(event.payload);
+  });
+  const unlistenReveal = await current.listen<CaptureReveal>("capture-reveal", (event) => {
+    if (event.payload.seq === lastSeq) {
+      revealed.value = true;
+      overlayEl.value?.classList.add("revealed");
+    }
+  });
+  const unlistenSelection = await current.listen<CaptureSelectionSync>(
+    "capture-selection",
+    (event) => {
+      const payload = event.payload;
+      if (payload.seq !== lastSeq || payload.owner === monitor) return;
+      if (selectionOwner.value !== payload.owner || payload.dragging) {
+        textInput.value = null;
+        resetOcr();
+      }
+      selectionOwner.value = payload.owner;
+      selectionDragging.value = payload.dragging;
+      selection.value = payload.rect;
+      if (payload.rect || payload.dragging) {
+        hoverRect.value = null;
+        picker.value = null;
+      }
+      if (Array.isArray(payload.strokes)) {
+        strokes.value = payload.strokes as Stroke[];
+        redoStack.value = [];
+      }
+      redraw();
+    },
+  );
+  const unlistenClear = await current.listen<CaptureClear>("capture-clear", (event) => {
+    releaseMemory(event.payload.seq);
+  });
+  unlisten = () => {
+    unlistenHotkeys();
+    unlistenStart();
+    unlistenReveal();
+    unlistenSelection();
+    unlistenClear();
+  };
+  try {
+    // 窗口被重建（显示器变更）时直接拉取本屏活跃会话元数据并初始化。
+    await beginSession(await api.getCaptureMeta(monitor));
+  } catch {
+    // 静默：等待下一次 start_capture 派发。
+  }
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onKeyDown);
+  window.removeEventListener("storage", onStorageChange);
+  cancelScheduledSync();
+  unlisten?.();
+});
+</script>
+
+<template>
+  <div ref="overlayEl" class="overlay" :class="{ revealed }" @contextmenu.prevent="cancel">
+    <canvas ref="frozenCanvasEl" class="frozen" :style="imageStyle" />
+    <div v-if="!activeLocalRect" class="dim-idle" />
+    <canvas
+      ref="canvasEl"
+      class="layer"
+      :style="imageStyle"
+      @pointerdown="onPointerDown"
+      @pointermove="onPointerMove"
+      @pointerleave="onPointerLeave"
+      @pointerup="onPointerUp"
+      @pointercancel="onPointerUp"
+    />
+
+    <OcrTextLayer
+      v-if="ocrOrigin && ocrLines.length > 0 && ocrVisible"
+      :lines="ocrLines"
+      :origin="ocrOrigin"
+      :dpr="dpr"
+    />
+
+    <input
+      v-if="textInput"
+      ref="textInputEl"
+      v-model="textInput.value"
+      class="text-input"
+      :style="textInputStyle"
+      placeholder="输入文字，Enter 确认"
+      spellcheck="false"
+      @keydown="onTextKeyDown"
+      @blur="commitText"
+    />
+
+    <div
+      v-if="showToolbar"
+      class="toolbar-wrap"
+      :class="{ dragging: drag !== null }"
+      :style="toolbarStyle"
+    >
+      <ToolBar
+        :tool="tool"
+        :color="color"
+        :width="width"
+        :can-undo="strokes.length > 0"
+        :can-redo="redoStack.length > 0"
+        :ocr-busy="ocrBusy"
+        :ocr-visible="ocrVisible"
+        :has-ocr="ocrLines.length > 0"
+        :translating="translating"
+        :busy="busy"
+        :hotkeys="hotkeys"
+        @pick-tool="tool = $event"
+        @pick-color="color = $event"
+        @pick-width="width = $event"
+        @toggle-ocr-visible="ocrVisible = !ocrVisible"
+        @undo="undo"
+        @redo="redo"
+        @ocr="runOcr"
+        @translate="runTranslate"
+        @copy-text="copyAllText"
+        @pin="finish('pin')"
+        @save="finish('save')"
+        @copy="finish('copy')"
+        @cancel="cancel"
+      />
+      <div class="hint">
+        单击选中窗口或拖拽框选 · {{ hotkeys.copy }} / Enter 复制 · {{ hotkeys.save }} 保存 ·
+        {{ hotkeys.pin }} 贴图 · {{ hotkeys.ocrCopy }} OCR复制 · {{ hotkeys.undo }} 撤销 ·
+        {{ hotkeys.cancel }} 取消
+      </div>
+    </div>
+
+    <TranslatePanel
+      v-if="translateOpen && translation"
+      :result="translation"
+      :loading="translating"
+      :anchor="translateAnchor"
+      @close="translateOpen = false"
+    />
+
+    <ColorLoupe
+      v-if="showColorLoupe && picker"
+      :source="frozenCanvasEl"
+      :local-x="picker.localX"
+      :local-y="picker.localY"
+      :client-x="picker.clientX"
+      :client-y="picker.clientY"
+      :color="picker.color"
+      :format="colorFormat"
+      :view-w="loupeViewSize.width"
+      :view-h="loupeViewSize.height"
+      :dpr="dpr"
+    />
+  </div>
+</template>
+
+<style scoped>
+.overlay {
+  position: fixed;
+  inset: 0;
+  cursor: crosshair;
+  opacity: 0.001;
+  will-change: opacity;
+}
+
+.overlay.revealed {
+  opacity: 1;
+}
+
+.frozen {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+  user-select: none;
+  pointer-events: none;
+}
+
+.dim-idle {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+
+.layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+  touch-action: none;
+}
+
+.text-input {
+  position: absolute;
+  z-index: 12;
+  min-width: 120px;
+  background: var(--surface-float);
+  border: 1px dashed currentColor;
+  border-radius: 4px;
+  padding: 2px 4px;
+  line-height: 1;
+  outline: none;
+  font-family: inherit;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.toolbar-wrap {
+  position: absolute;
+  z-index: 10;
+}
+
+.toolbar-wrap.dragging {
+  pointer-events: none;
+}
+
+.hint {
+  margin-top: 5px;
+  font-size: 11px;
+  color: rgba(238, 241, 246, 0.68);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+  white-space: nowrap;
+}
+</style>

@@ -1,0 +1,282 @@
+:root {
+  color-scheme: light dark;
+
+  --bg-light: #f4f6f9;
+  --panel-light: #ffffff;
+  --panel-2-light: #ebeff5;
+  --line-light: #d7dde6;
+  --fg-light: #171a1f;
+  --muted-light: #5c6675;
+  --accent-light: #2563eb;
+  --danger-light: #dc2626;
+  --ok-light: #16a34a;
+  --surface-float-light: rgba(255, 255, 255, 0.92);
+  --surface-float-strong-light: rgba(255, 255, 255, 0.96);
+  --surface-badge-light: rgba(255, 255, 255, 0.88);
+  --line-float-light: rgba(15, 23, 42, 0.14);
+  --line-subtle-light: rgba(15, 23, 42, 0.08);
+  --hover-bg-light: rgba(15, 23, 42, 0.08);
+  --btn-hover-bg-light: #e2e8f0;
+  --btn-hover-line-light: #c1cad6;
+  --accent-soft-bg-light: rgba(37, 99, 235, 0.14);
+  --accent-soft-fg-light: #1d4ed8;
+  --confirm-fg-light: #15803d;
+  --confirm-hover-bg-light: rgba(22, 163, 74, 0.14);
+  --confirm-hover-fg-light: #166534;
+  --danger-fg-light: #dc2626;
+  --danger-hover-bg-light: rgba(220, 38, 38, 0.12);
+  --danger-hover-fg-light: #b91c1c;
+  --toast-error-fg-light: #991b1b;
+  --swatch-ring-light: rgba(15, 23, 42, 0.25);
+  --swatch-active-border-light: #171a1f;
+  --sidebar-bg-light: #eef1f6;
+  --switch-off-light: #cbd5e1;
+
+  --bg-dark: #14161a;
+  --panel-dark: #1d2026;
+  --panel-2-dark: #262a32;
+  --line-dark: #333944;
+  --fg-dark: #eef1f6;
+  --muted-dark: #9aa3b2;
+  --accent-dark: #2f80ed;
+  --danger-dark: #ff5c52;
+  --ok-dark: #34c759;
+  --surface-float-dark: rgba(20, 22, 26, 0.92);
+  --surface-float-strong-dark: rgba(20, 22, 26, 0.96);
+  --surface-badge-dark: rgba(20, 22, 26, 0.78);
+  --line-float-dark: rgba(255, 255, 255, 0.14);
+  --line-subtle-dark: rgba(255, 255, 255, 0.08);
+  --hover-bg-dark: rgba(255, 255, 255, 0.12);
+  --btn-hover-bg-dark: #2f353f;
+  --btn-hover-line-dark: #4a5361;
+  --accent-soft-bg-dark: rgba(47, 128, 237, 0.22);
+  --accent-soft-fg-dark: #84b6ff;
+  --confirm-fg-dark: #7ee79b;
+  --confirm-hover-bg-dark: rgba(52, 199, 89, 0.2);
+  --confirm-hover-fg-dark: #9bf3b3;
+  --danger-fg-dark: #ff9c96;
+  --danger-hover-bg-dark: rgba(255, 92, 82, 0.22);
+  --danger-hover-fg-dark: #ffd9d6;
+  --toast-error-fg-dark: #ffd9d6;
+  --swatch-ring-dark: rgba(255, 255, 255, 0.35);
+  --swatch-active-border-dark: #ffffff;
+  --sidebar-bg-dark: #181b20;
+  --switch-off-dark: #3f4754;
+
+  --shadow-float-light: 0 10px 28px rgba(15, 23, 42, 0.16);
+  --shadow-float-dark: 0 10px 28px rgba(0, 0, 0, 0.48);
+  --shadow-sm-light: 0 6px 18px rgba(15, 23, 42, 0.14);
+  --shadow-sm-dark: 0 6px 18px rgba(0, 0, 0, 0.4);
+  --scrollbar-thumb-light: rgba(15, 23, 42, 0.22);
+  --scrollbar-thumb-dark: rgba(255, 255, 255, 0.2);
+  --scrollbar-thumb-hover-light: rgba(15, 23, 42, 0.36);
+  --scrollbar-thumb-hover-dark: rgba(255, 255, 255, 0.32);
+
+  /* 默认浅色回退（供不支持 light-dark() 的旧环境使用） */
+  --bg: var(--bg-light);
+  --panel: var(--panel-light);
+  --panel-2: var(--panel-2-light);
+  --line: var(--line-light);
+  --fg: var(--fg-light);
+  --muted: var(--muted-light);
+  --accent: var(--accent-light);
+  --danger: var(--danger-light);
+  --ok: var(--ok-light);
+  --surface-float: var(--surface-float-light);
+  --surface-float-strong: var(--surface-float-strong-light);
+  --surface-badge: var(--surface-badge-light);
+  --line-float: var(--line-float-light);
+  --line-subtle: var(--line-subtle-light);
+  --hover-bg: var(--hover-bg-light);
+  --btn-hover-bg: var(--btn-hover-bg-light);
+  --btn-hover-line: var(--btn-hover-line-light);
+  --accent-soft-bg: var(--accent-soft-bg-light);
+  --accent-soft-fg: var(--accent-soft-fg-light);
+  --confirm-fg: var(--confirm-fg-light);
+  --confirm-hover-bg: var(--confirm-hover-bg-light);
+  --confirm-hover-fg: var(--confirm-hover-fg-light);
+  --danger-fg: var(--danger-fg-light);
+  --danger-hover-bg: var(--danger-hover-bg-light);
+  --danger-hover-fg: var(--danger-hover-fg-light);
+  --toast-error-fg: var(--toast-error-fg-light);
+  --swatch-ring: var(--swatch-ring-light);
+  --swatch-active-border: var(--swatch-active-border-light);
+  --sidebar-bg: var(--sidebar-bg-light);
+  --switch-off: var(--switch-off-light);
+  --shadow-float: var(--shadow-float-light);
+  --shadow-sm: var(--shadow-sm-light);
+  --scrollbar-thumb: var(--scrollbar-thumb-light);
+  --scrollbar-thumb-hover: var(--scrollbar-thumb-hover-light);
+
+  accent-color: var(--accent);
+  font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  font-size: 14px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) {
+    --bg: var(--bg-dark);
+    --panel: var(--panel-dark);
+    --panel-2: var(--panel-2-dark);
+    --line: var(--line-dark);
+    --fg: var(--fg-dark);
+    --muted: var(--muted-dark);
+    --accent: var(--accent-dark);
+    --danger: var(--danger-dark);
+    --ok: var(--ok-dark);
+    --surface-float: var(--surface-float-dark);
+    --surface-float-strong: var(--surface-float-strong-dark);
+    --surface-badge: var(--surface-badge-dark);
+    --line-float: var(--line-float-dark);
+    --line-subtle: var(--line-subtle-dark);
+    --hover-bg: var(--hover-bg-dark);
+    --btn-hover-bg: var(--btn-hover-bg-dark);
+    --btn-hover-line: var(--btn-hover-line-dark);
+    --accent-soft-bg: var(--accent-soft-bg-dark);
+    --accent-soft-fg: var(--accent-soft-fg-dark);
+    --confirm-fg: var(--confirm-fg-dark);
+    --confirm-hover-bg: var(--confirm-hover-bg-dark);
+    --confirm-hover-fg: var(--confirm-hover-fg-dark);
+    --danger-fg: var(--danger-fg-dark);
+    --danger-hover-bg: var(--danger-hover-bg-dark);
+    --danger-hover-fg: var(--danger-hover-fg-dark);
+    --toast-error-fg: var(--toast-error-fg-dark);
+    --swatch-ring: var(--swatch-ring-dark);
+    --swatch-active-border: var(--swatch-active-border-dark);
+    --sidebar-bg: var(--sidebar-bg-dark);
+    --switch-off: var(--switch-off-dark);
+    --shadow-float: var(--shadow-float-dark);
+    --shadow-sm: var(--shadow-sm-dark);
+    --scrollbar-thumb: var(--scrollbar-thumb-dark);
+    --scrollbar-thumb-hover: var(--scrollbar-thumb-hover-dark);
+  }
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+  --shadow-float: var(--shadow-float-dark);
+  --shadow-sm: var(--shadow-sm-dark);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+  --shadow-float: var(--shadow-float-light);
+  --shadow-sm: var(--shadow-sm-light);
+}
+
+@supports (color: light-dark(white, black)) {
+  :root {
+    --bg: light-dark(var(--bg-light), var(--bg-dark));
+    --panel: light-dark(var(--panel-light), var(--panel-dark));
+    --panel-2: light-dark(var(--panel-2-light), var(--panel-2-dark));
+    --line: light-dark(var(--line-light), var(--line-dark));
+    --fg: light-dark(var(--fg-light), var(--fg-dark));
+    --muted: light-dark(var(--muted-light), var(--muted-dark));
+    --accent: light-dark(var(--accent-light), var(--accent-dark));
+    --danger: light-dark(var(--danger-light), var(--danger-dark));
+    --ok: light-dark(var(--ok-light), var(--ok-dark));
+    --surface-float: light-dark(var(--surface-float-light), var(--surface-float-dark));
+    --surface-float-strong: light-dark(
+      var(--surface-float-strong-light),
+      var(--surface-float-strong-dark)
+    );
+    --surface-badge: light-dark(var(--surface-badge-light), var(--surface-badge-dark));
+    --line-float: light-dark(var(--line-float-light), var(--line-float-dark));
+    --line-subtle: light-dark(var(--line-subtle-light), var(--line-subtle-dark));
+    --hover-bg: light-dark(var(--hover-bg-light), var(--hover-bg-dark));
+    --btn-hover-bg: light-dark(var(--btn-hover-bg-light), var(--btn-hover-bg-dark));
+    --btn-hover-line: light-dark(var(--btn-hover-line-light), var(--btn-hover-line-dark));
+    --accent-soft-bg: light-dark(var(--accent-soft-bg-light), var(--accent-soft-bg-dark));
+    --accent-soft-fg: light-dark(var(--accent-soft-fg-light), var(--accent-soft-fg-dark));
+    --confirm-fg: light-dark(var(--confirm-fg-light), var(--confirm-fg-dark));
+    --confirm-hover-bg: light-dark(var(--confirm-hover-bg-light), var(--confirm-hover-bg-dark));
+    --confirm-hover-fg: light-dark(var(--confirm-hover-fg-light), var(--confirm-hover-fg-dark));
+    --danger-fg: light-dark(var(--danger-fg-light), var(--danger-fg-dark));
+    --danger-hover-bg: light-dark(var(--danger-hover-bg-light), var(--danger-hover-bg-dark));
+    --danger-hover-fg: light-dark(var(--danger-hover-fg-light), var(--danger-hover-fg-dark));
+    --toast-error-fg: light-dark(var(--toast-error-fg-light), var(--toast-error-fg-dark));
+    --swatch-ring: light-dark(var(--swatch-ring-light), var(--swatch-ring-dark));
+    --swatch-active-border: light-dark(
+      var(--swatch-active-border-light),
+      var(--swatch-active-border-dark)
+    );
+    --sidebar-bg: light-dark(var(--sidebar-bg-light), var(--sidebar-bg-dark));
+    --switch-off: light-dark(var(--switch-off-light), var(--switch-off-dark));
+    --scrollbar-thumb: light-dark(var(--scrollbar-thumb-light), var(--scrollbar-thumb-dark));
+    --scrollbar-thumb-hover: light-dark(
+      var(--scrollbar-thumb-hover-light),
+      var(--scrollbar-thumb-hover-dark)
+    );
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  color: var(--fg);
+}
+
+body {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+button {
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--fg);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 10px;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+button:hover:not(:disabled) {
+  background: var(--btn-hover-bg);
+  border-color: var(--btn-hover-line);
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+button.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+input[type="text"],
+input[type="password"],
+select {
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 8px;
+  outline: none;
+}
+
+input[type="text"]:focus,
+input[type="password"]:focus,
+select:focus {
+  border-color: var(--accent);
+}
