@@ -20,6 +20,8 @@ import { toast, toastError } from "../lib/toast";
 
 const win = getCurrentWindow();
 const id = currentLabel().replace(/^pin-/, "");
+/** 图片上方预留的工具栏带高度（CSS 像素），与 Rust 端 TOOLBAR_BAND_LOGICAL 一致。 */
+const TOOLBAR_BAND = 38;
 let unlistenScale: UnlistenFn | undefined;
 let unlistenHotkeys: UnlistenFn | undefined;
 let ocrPending: Promise<OcrLine[]> | null = null;
@@ -46,7 +48,8 @@ const imageStyle = computed(() => ({
 async function syncWindowSize(): Promise<void> {
   if (phys.value.width <= 0 || phys.value.height <= 0) return;
   const width = Math.max(1, Math.round(phys.value.width * zoom.value));
-  const height = Math.max(1, Math.round(phys.value.height * zoom.value));
+  const height =
+    Math.max(1, Math.round(phys.value.height * zoom.value)) + Math.round(TOOLBAR_BAND * dprOf());
   try {
     await win.setSize(new PhysicalSize(width, height));
   } catch (error) {
@@ -200,6 +203,7 @@ onMounted(async () => {
     phys.value = { width: image.width, height: image.height };
     dpr.value = window.devicePixelRatio || 1;
     src.value = `data:image/png;base64,${image.annotatedBase64}`;
+    await syncWindowSize();
     await api.overlayReady(currentLabel());
     // 贴图显示后静默在后台自动执行 OCR，不弹窗打扰。
     void runOcr(true);
@@ -225,23 +229,25 @@ onBeforeUnmount(() => {
     @pointerleave="hovering = false"
   >
     <div class="drag-area" data-tauri-drag-region>
-      <img
-        class="shot"
-        :src="src"
-        :style="imageStyle"
-        alt=""
-        draggable="false"
-        @dragstart.prevent
-      />
-    </div>
+      <div class="shot-wrap" :style="{ top: `${TOOLBAR_BAND}px` }">
+        <img
+          class="shot"
+          :src="src"
+          :style="imageStyle"
+          alt=""
+          draggable="false"
+          @dragstart.prevent
+        />
 
-    <OcrTextLayer
-      v-if="ocrLines.length > 0 && ocrVisible"
-      :lines="ocrLines"
-      :origin="{ x: 0, y: 0, w: phys.width, h: phys.height }"
-      :dpr="dpr"
-      :zoom="zoom"
-    />
+        <OcrTextLayer
+          v-if="ocrLines.length > 0 && ocrVisible"
+          :lines="ocrLines"
+          :origin="{ x: 0, y: 0, w: phys.width, h: phys.height }"
+          :dpr="dpr"
+          :zoom="zoom"
+        />
+      </div>
+    </div>
 
     <div v-if="hovering" class="bar">
       <button
@@ -320,7 +326,14 @@ onBeforeUnmount(() => {
   background: transparent;
 }
 
-.pin::after {
+.shot-wrap {
+  position: absolute;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+}
+
+.shot-wrap::after {
   content: "";
   position: absolute;
   inset: 0;
@@ -336,7 +349,7 @@ onBeforeUnmount(() => {
     box-shadow 120ms ease;
 }
 
-.pin:hover::after {
+.pin:hover .shot-wrap::after {
   border-color: #4c9aff;
   box-shadow:
     inset 0 0 0 1px rgba(255, 255, 255, 0.85),
@@ -356,8 +369,8 @@ onBeforeUnmount(() => {
 
 .bar {
   position: absolute;
-  top: 6px;
-  right: 6px;
+  top: 1px;
+  right: 1px;
   z-index: 30;
   display: flex;
   align-items: center;
@@ -378,8 +391,8 @@ onBeforeUnmount(() => {
 }
 
 .bar .icon-btn {
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   padding: 0;
   display: inline-flex;
   align-items: center;
@@ -412,8 +425,8 @@ onBeforeUnmount(() => {
 .zoom {
   position: absolute;
   left: 4px;
-  bottom: 4px;
-  z-index: 30;
+  top: 9px;
+  z-index: 20;
   padding: 2px 6px;
   border-radius: 6px;
   font-size: 11px;

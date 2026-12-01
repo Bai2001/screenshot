@@ -7,6 +7,8 @@ use crate::clipboard;
 use crate::state::{AppState, PinImage};
 
 pub const PIN_PREFIX: &str = "pin-";
+/// 贴图窗口在图片上方预留的工具栏逻辑高度（与前端 `PinView.vue` 的 `TOOLBAR_BAND` 一致）。
+const TOOLBAR_BAND_LOGICAL: f64 = 38.0;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,13 +82,15 @@ pub fn create_pin_window(
     }
 
     let scale = if scale > 0.0 { scale } else { 1.0 };
+    // 图片上方留出工具栏带，工具条不再压住截图内容。
+    let band = (TOOLBAR_BAND_LOGICAL * f64::from(scale)).round() as i32;
     let label = format!("{PIN_PREFIX}{id}");
     let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
         .title("SnapPin 贴图")
         .additional_browser_args(crate::BROWSER_ARGS)
         .inner_size(
             f64::from(width) / f64::from(scale),
-            f64::from(height) / f64::from(scale),
+            f64::from(height + band as u32) / f64::from(scale),
         )
         .decorations(false)
         .transparent(true)
@@ -99,23 +103,28 @@ pub fn create_pin_window(
         .build()
         .map_err(|e| format!("创建贴图窗口失败：{e}"))?;
 
+    // 图片本体位于窗口顶部工具栏带之下，窗口 y 相应上移 band，使图片仍落在原桌面位置。
+    let (mx, my, mw, mh, _) = monitor_at_cursor(app);
+    let max_x = (mx + mw as i32 - width as i32).max(mx);
+    let max_y = (my + mh as i32 - (height as i32 + band)).max(my);
     let target_pos = match position {
-        Some(pos) => pos,
+        Some(pos) => PhysicalPosition::new(
+            pos.x.clamp(mx, max_x),
+            (pos.y - band).clamp(my, max_y),
+        ),
         None => {
             let cursor = app
                 .cursor_position()
                 .unwrap_or(PhysicalPosition::new(100.0, 100.0));
-            let (mx, my, mw, mh, _) = monitor_at_cursor(app);
-            let max_x = (mx + mw as i32 - width as i32).max(mx);
-            let max_y = (my + mh as i32 - height as i32).max(my);
-            let x = (cursor.x as i32 + 16).clamp(mx, max_x);
-            let y = (cursor.y as i32 + 16).clamp(my, max_y);
-            PhysicalPosition::new(x, y)
+            PhysicalPosition::new(
+                (cursor.x as i32 + 16).clamp(mx, max_x),
+                (cursor.y as i32 + 16 - band).clamp(my, max_y),
+            )
         }
     };
     // 先定位到目标显示器再设置物理尺寸，避免跨不同 DPI 屏幕移动时触发 WM_DPICHANGED 缩放。
     let _ = window.set_position(target_pos);
-    let _ = window.set_size(PhysicalSize::new(width, height));
+    let _ = window.set_size(PhysicalSize::new(width, height + band as u32));
     let _ = window.set_resizable(false);
 
     // 前端未及时 overlay_ready 时的兜底显示。
