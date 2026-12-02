@@ -66,6 +66,41 @@ pub struct CaptureReveal {
 /// 抓屏序号，每次会话自增。
 static CAPTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+fn profile_time() -> Option<u128> {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("SNAP_PIN_PROFILE").is_some());
+    if !*ENABLED {
+        return None;
+    }
+    Some(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_micros(),
+    )
+}
+
+fn profile_at(time: Option<u128>, seq: u64, stage: &'static str, monitor: Option<usize>) {
+    use std::io::Write;
+    if let Some(us) = time {
+        let mut out = std::io::stderr().lock();
+        let _ = write!(
+            out,
+            "SNAP_PIN_PROFILE ts_ms={}.{:03} seq={seq} stage={stage}",
+            us / 1000,
+            us % 1000
+        );
+        if let Some(index) = monitor {
+            let _ = write!(out, " monitor={index}");
+        }
+        let _ = writeln!(out);
+    }
+}
+
+fn profile(seq: u64, stage: &'static str, monitor: Option<usize>) {
+    profile_at(profile_time(), seq, stage, monitor);
+}
+
 fn next_capture_seq() -> u64 {
     CAPTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
 }
@@ -198,9 +233,10 @@ fn focus_overlay_at_cursor(app: &AppHandle) {
 /// 同步命令/热键回调都跑在主线程上，而 xcap 抓屏在锁屏等异常状态下可能长时间阻塞，
 /// 因此这里必须把工作挪到独立线程，避免整个应用卡死。
 pub fn start_capture(app: &AppHandle) -> Result<(), String> {
+    let entry = profile_time();
     let handle = app.clone();
     std::thread::spawn(move || {
-        if let Err(err) = push_capture(&handle) {
+        if let Err(err) = push_capture(&handle, entry) {
             eprintln!("开始截图失败：{err}");
         }
     });
@@ -635,13 +671,15 @@ fn ensure_overlays_for_metas(app: &AppHandle, metas: &[MonitorMeta]) -> Result<(
 ///
 /// 先确保屏幕无遮罩再单次枚举显示器并第一时间抓屏，最后在窗口隐藏态
 /// 通过二进制 IPC 把原始 RGBA 像素交给前端绘入离屏画布，集齐所有屏后统一显示。
-fn push_capture(app: &AppHandle) -> Result<(), String> {
+fn push_capture(app: &AppHandle, entry: Option<u128>) -> Result<(), String> {
     let state = app.state::<AppState>();
     let _capture_guard = state
         .capture_lock
         .lock()
         .map_err(|_| "抓屏锁被污染".to_string())?;
     let seq = next_capture_seq();
+    profile_at(entry, seq, "entry", None);
+    profile(seq, "lock_acquired", None);
     // 1. 遮罩当前处于可见态时才需要立即隐藏并等合成器落帧，常规路径直接抓屏。
     let settle = state
         .overlays_revealed
@@ -651,9 +689,16 @@ fn push_capture(app: &AppHandle) -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(HIDE_SETTLE_MS));
     }
     // 2. 读取布局元数据并在作用域线程里并发抓屏与枚举桌面可见窗口，把耗时压到最慢单屏。
+    profile(seq, "layout_begin", None);
     let metas = monitor_layout()?;
+    profile(seq, "layout_end", None);
     let (captured, windows) = std::thread::scope(|scope| {
-        let win_handle = scope.spawn(|| enumerate_visible_windows(&metas));
+        let win_handle = scope.spawn(|| {
+            profile(seq, "windows_begin", None);
+            let windows = enumerate_visible_windows(&metas);
+            profile(seq, "windows_end", None);
+            windows
+        });
         let handles: Vec<_> = metas
             .iter()
             .map(|meta| {
@@ -664,9 +709,11 @@ fn push_capture(app: &AppHandle) -> Result<(), String> {
                     let cy = my.saturating_add((mh / 2) as i32);
                     let monitor = xcap::Monitor::from_point(cx, cy)
                         .map_err(|e| format!("定位显示器 {index} 失败：{e}"))?;
+                    profile(seq, "capture_begin", Some(index));
                     let image = monitor
                         .capture_image()
                         .map_err(|e| format!("截取显示器 {index} 失败：{e}"))?;
+                    profile(seq, "capture_end", Some(index));
                     let scale = monitor.scale_factor().unwrap_or(mscale);
                     Ok((index, image, scale, mx, my))
                 })
@@ -728,7 +775,9 @@ fn push_capture(app: &AppHandle) -> Result<(), String> {
         .collect();
 
     // 3. 校验常驻遮罩是否与当前显示器布局一致（未变更时微秒级跳过）。
+    profile(seq, "validate_begin", None);
     ensure_overlays_for_metas(app, &metas)?;
+    profile(seq, "validate_end", None);
 
     // 4. 重置多屏同步屏障，先唤醒遮罩窗口以激活 GPU 合成器（视觉仍为透明），再派发 capture-start。
     let barrier_labels: Vec<String> = jobs
@@ -742,6 +791,8 @@ fn push_capture(app: &AppHandle) -> Result<(), String> {
     let wake_labels = barrier_labels;
     let _ = app.run_on_main_thread(move || wake_overlays_for_paint(&wake_app, &wake_labels));
     for (monitor, width, height, scale, origin_x, origin_y) in &jobs {
+        let index = monitor.parse().ok();
+        profile(seq, "dispatch_begin", index);
         let _ = app.emit_to(
             tauri::EventTarget::webview_window(format!("{CAPTURE_PREFIX}{monitor}")),
             "capture-start",
@@ -756,6 +807,7 @@ fn push_capture(app: &AppHandle) -> Result<(), String> {
                 windows: windows.clone(),
             },
         );
+        profile(seq, "dispatch_end", index);
     }
 
     // 5. 遮罩揭示后再兜底抢焦点，避免极快按 Esc 后把隐藏窗口拉回焦点。
@@ -793,6 +845,7 @@ fn push_capture(app: &AppHandle) -> Result<(), String> {
                 .and_then(|mut barrier| barrier.force_show(seq))
         });
         if let Some(labels) = labels {
+            profile(seq, "reveal_timeout", None);
             let handle = fallback.clone();
             let _ = fallback.run_on_main_thread(move || reveal_all_overlays(&handle, seq, &labels));
         }
@@ -814,6 +867,7 @@ fn wake_overlays_for_paint(app: &AppHandle, labels: &[String]) {
 
 /// 在主线程一次性揭示全部遮罩（关掉鼠标穿透并翻转 opacity 为 1）并聚焦光标所在屏。
 fn reveal_all_overlays(app: &AppHandle, seq: u64, labels: &[String]) {
+    profile(seq, "reveal_begin", None);
     if let Some(state) = app.try_state::<AppState>() {
         state
             .overlays_revealed
@@ -832,6 +886,7 @@ fn reveal_all_overlays(app: &AppHandle, seq: u64, labels: &[String]) {
         );
     }
     focus_overlay_at_cursor(app);
+    profile(seq, "reveal_end", None);
 }
 
 /// 隐藏所有遮罩窗口并清空后端会话（不通知前端清理，用于新一轮抓屏前）。
@@ -944,12 +999,13 @@ pub fn sync_capture_selection(app: AppHandle, payload: CaptureSelectionSync) -> 
     Ok(())
 }
 
-/// 按显示器序号直接返回整屏原始 RGBA 像素（二进制 IPC，省去 PNG 编解码往返）。
+/// 传输原始 RGBA；支持浏览器原生解压时用快速 zlib 压缩，保留后端原图供裁剪。
 #[tauri::command]
 pub async fn get_capture_raw(
     app: AppHandle,
     monitor: String,
     seq: u64,
+    deflate: Option<bool>,
 ) -> Result<tauri::ipc::Response, String> {
     let raw = {
         let state = app.state::<AppState>();
@@ -965,9 +1021,24 @@ pub async fn get_capture_raw(
         }
         session.raw.clone()
     };
-    let bytes = tauri::async_runtime::spawn_blocking(move || (*raw).clone())
-        .await
-        .map_err(|e| format!("读取冻结图数据异常：{e}"))?;
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        let index = monitor.parse().ok();
+        use std::io::Write;
+        profile(seq, "encode_begin", index);
+        let bytes = if deflate == Some(true) {
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(&raw)?;
+            encoder.finish()?
+        } else {
+            (*raw).clone()
+        };
+        profile(seq, "encode_end", index);
+        Ok::<_, std::io::Error>(bytes)
+    })
+    .await
+    .map_err(|e| format!("读取冻结图数据异常：{e}"))?
+    .map_err(|e| format!("压缩冻结图失败：{e}"))?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -1041,6 +1112,10 @@ pub fn overlay_ready(app: AppHandle, label: String, seq: Option<u64>) -> Result<
     let Some(seq) = seq.filter(|&s| is_seq_active(&app, s)) else {
         return Ok(());
     };
+    let index = label
+        .strip_prefix(CAPTURE_PREFIX)
+        .and_then(|s| s.parse().ok());
+    profile(seq, "ready", index);
     let ready_labels = {
         let state = app.state::<AppState>();
         let mut barrier = state

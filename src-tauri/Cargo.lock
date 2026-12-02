@@ -5579,6 +5579,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "base64 0.23.1",
+ "flate2",
  "image",
  "oar-ocr",
  "reqwest 0.12.28",

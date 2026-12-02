@@ -105,8 +105,31 @@ function ipcRect(rect: PhysRect): PhysRect {
 
 export const api = {
   getCaptureMeta: (monitor: string) => invoke<CaptureStart>("get_capture_meta", { monitor }),
-  getCaptureRaw: (monitor: string, seq: number) =>
-    invoke<ArrayBuffer>("get_capture_raw", { monitor, seq }),
+  getCaptureRaw: async (
+    monitor: string,
+    seq: number,
+    expectedBytes: number,
+  ): Promise<ArrayBuffer> => {
+    const deflate = typeof DecompressionStream !== "undefined";
+    const bytes = await invoke<ArrayBuffer>("get_capture_raw", { monitor, seq, deflate });
+    if (!deflate) return bytes;
+    const pixels = new Response(bytes).body!.pipeThrough(new DecompressionStream("deflate"));
+    const reader = pixels.getReader();
+    const target = new Uint8Array(expectedBytes);
+    let offset = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        target.set(value, offset);
+        offset += value.byteLength;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (offset !== expectedBytes) throw new Error("冻结图像素数据长度不匹配");
+    return target.buffer;
+  },
   overlayReady: (label: string, seq?: number) =>
     invoke<void>("overlay_ready", seq === undefined ? { label } : { label, seq }),
   syncCaptureSelection: (payload: CaptureSelectionSync) =>

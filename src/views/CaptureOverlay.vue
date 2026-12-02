@@ -955,17 +955,35 @@ function waitPaintCommit(): Promise<void> {
   });
 }
 
+const profileCapture = import.meta.env.VITE_CAPTURE_PROFILE === "1";
+function epochMs() {
+  return performance.timeOrigin + performance.now();
+}
+let pendingProfile:
+  | { seq: number; start: number; raw?: number; drawn?: number; paint?: number }
+  | undefined;
+
 /** 新会话开始：在透明活跃态并行拉取原始 RGBA 像素并等 GPU 纹理提交，再回报就绪同帧揭示。 */
 async function beginSession(start: CaptureStart): Promise<void> {
   // 连按热键会并发多轮抓屏：迟到的旧会话直接忽略，避免覆盖正在进行的新会话。
   if (start.seq < lastSeq) return;
   lastSeq = start.seq;
+  const profile = profileCapture
+    ? (pendingProfile = { seq: start.seq, start: epochMs() } as NonNullable<typeof pendingProfile>)
+    : undefined;
   cancelScheduledSync();
   frozenPixels = null;
   frozenWidth = 0;
   frozenHeight = 0;
   picker.value = null;
-  const rawPromise = api.getCaptureRaw(monitor, start.seq);
+  const expectedBytes = start.width * start.height * 4;
+  let rawPromise = api.getCaptureRaw(monitor, start.seq, expectedBytes);
+  if (profile) {
+    rawPromise = rawPromise.then((buffer) => {
+      profile.raw = epochMs();
+      return buffer;
+    });
+  }
   revealed.value = false;
   overlayEl.value?.classList.remove("revealed");
   selection.value = null;
@@ -988,7 +1006,6 @@ async function beginSession(start: CaptureStart): Promise<void> {
     if (start.seq !== lastSeq) return;
     const frozen = frozenCanvasEl.value;
     const fctx = frozen?.getContext("2d", { alpha: false });
-    const expectedBytes = start.width * start.height * 4;
     if (frozen && fctx && buffer.byteLength === expectedBytes) {
       if (frozen.width !== start.width || frozen.height !== start.height) {
         frozen.width = start.width;
@@ -1002,8 +1019,10 @@ async function beginSession(start: CaptureStart): Promise<void> {
       fctx.putImageData(imageData, 0, 0);
     }
     redraw();
+    if (profile) profile.drawn = epochMs();
     await waitPaintCommit();
     if (start.seq !== lastSeq) return;
+    if (profile) profile.paint = epochMs();
     await api.overlayReady(label, start.seq);
   } catch (error) {
     if (start.seq === lastSeq) toastError(error, "显示截图遮罩失败");
@@ -1058,6 +1077,12 @@ onMounted(async () => {
     if (event.payload.seq === lastSeq) {
       revealed.value = true;
       overlayEl.value?.classList.add("revealed");
+      if (profileCapture && pendingProfile?.seq === event.payload.seq) {
+        performance.mark("capture-profile", {
+          detail: { ...pendingProfile, monitor, label, reveal: epochMs() },
+        });
+        pendingProfile = undefined;
+      }
     }
   });
   const unlistenSelection = await current.listen<CaptureSelectionSync>(
