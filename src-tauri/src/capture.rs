@@ -2,7 +2,8 @@ use base64::Engine as _;
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use serde::{Deserialize, Serialize};
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
 };
 
 use crate::clipboard;
@@ -522,10 +523,37 @@ fn build_overlay(app: &AppHandle, meta: &MonitorMeta) -> Result<(), String> {
         .minimizable(false)
         .build()
         .map_err(|e| format!("创建截图遮罩窗口失败：{e}"))?;
+    let _ = window.set_resizable(false);
+    apply_overlay_geometry(&window, meta);
+    Ok(())
+}
+
+/// 把遮罩窗口贴回对应显示器的桌面物理矩形。
+fn apply_overlay_geometry(window: &WebviewWindow, meta: &MonitorMeta) {
     let _ = window.set_position(PhysicalPosition::new(meta.x, meta.y));
     let _ = window.set_size(PhysicalSize::new(meta.w, meta.h));
-    let _ = window.set_resizable(false);
-    Ok(())
+}
+
+/// 核对每个遮罩窗口当前是否真的贴在各自显示器上。
+///
+/// 只比对枚举出的布局不够：副屏从桌面拓扑里消失时（RDP 单屏接入、显示器断电、
+/// 切换「仅电脑屏幕」），Windows 会把这个屏的遮罩窗口挪回主屏；拓扑恢复后枚举结果
+/// 与缓存布局一模一样，`ensure_overlays_for_metas` 会误判「无需处理」而直接返回，
+/// 副屏遮罩就一直叠在主屏上 —— 表现为「只有主屏有遮罩，重启软件才恢复」。
+///
+/// 尺寸用 `inner_size()`：`set_size` 映射到 `set_inner_size`，二者才是精确互逆；
+/// `outer_size()` 会带上无边框窗口的不可见边距。
+fn overlays_geometry_matches(app: &AppHandle, metas: &[MonitorMeta]) -> bool {
+    metas.iter().all(|meta| {
+        let Some(window) = app.get_webview_window(&format!("{CAPTURE_PREFIX}{}", meta.index))
+        else {
+            return false;
+        };
+        let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {
+            return false;
+        };
+        pos.x == meta.x && pos.y == meta.y && size.width == meta.w && size.height == meta.h
+    })
 }
 
 fn layout_slots(metas: &[MonitorMeta]) -> Vec<OverlaySlot> {
@@ -576,7 +604,15 @@ fn ensure_overlays_for_metas(app: &AppHandle, metas: &[MonitorMeta]) -> Result<(
         .lock()
         .map(|current| *current == slots)
         .unwrap_or(false);
-    if have == want && layout_matches {
+    // 光比对枚举布局不够：副屏从桌面拓扑里消失时（RDP 单屏接入、显示器断电、
+    // 切换「仅电脑屏幕」），Windows 会把这个屏的遮罩窗口收回主屏；拓扑恢复后枚举
+    // 结果与缓存布局一模一样，只看这两项会误判「无需处理」而直接返回，副屏遮罩就
+    // 一直叠在主屏上 —— 表现为「只有主屏有遮罩，重启软件才恢复」。
+    //
+    // 必须重建而不是原地 set_position/set_size：跨屏搬迁后 WebView2 的缩放上下文
+    // 仍是旧屏的，窗口几何改对了但冻结帧会画成错误比例。重建让 webview 直接在新的
+    // 显示器上创建，与启动时的路径一致。
+    if have == want && layout_matches && overlays_geometry_matches(app, metas) {
         return Ok(());
     }
 
