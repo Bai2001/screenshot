@@ -6,6 +6,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 
 
 import ColorLoupe from "../components/ColorLoupe.vue";
 import OcrTextLayer from "../components/OcrTextLayer.vue";
+import ToastHost from "../components/ToastHost.vue";
 import ToolBar from "../components/ToolBar.vue";
 import TranslatePanel from "../components/TranslatePanel.vue";
 import {
@@ -1025,7 +1026,11 @@ async function beginSession(start: CaptureStart): Promise<void> {
     if (profile) profile.paint = epochMs();
     await api.overlayReady(label, start.seq);
   } catch (error) {
-    if (start.seq === lastSeq) toastError(error, "显示截图遮罩失败");
+    if (start.seq === lastSeq) {
+      // 遮罩没揭示时 toast 随 .overlay 一起不可见，控制台留一份便于排查。
+      console.error("显示截图遮罩失败", error);
+      toastError(error, "显示截图遮罩失败");
+    }
   }
 }
 
@@ -1110,6 +1115,17 @@ onMounted(async () => {
   );
   const unlistenClear = await current.listen<CaptureClear>("capture-clear", (event) => {
     releaseMemory(event.payload.seq);
+    // 只改 DOM 不等于桌面已合成，两次 rAF 也只买到「渲染机会」，不是上屏证明。
+    // 拿不到这两次回调就干脆不回报：后端保留 stale，下一轮继续走隐藏 + 沉降。
+    // 宁可慢一次，也不能用定时器替合成器担保。
+    const blankSeq = event.payload.seq;
+    let reported = false;
+    const reportBlank = (): void => {
+      if (reported) return;
+      reported = true;
+      void api.overlayBlanked(blankSeq, label);
+    };
+    requestAnimationFrame(() => requestAnimationFrame(reportBlank));
   });
   unlisten = () => {
     unlistenHotkeys();
@@ -1228,6 +1244,10 @@ onBeforeUnmount(() => {
       :view-h="loupeViewSize.height"
       :dpr="dpr"
     />
+
+    <!-- toast 放在遮罩内部：常驻模式下窗口不会随截图结束而隐藏，
+         挂在 App 层的话提示会浮在桌面上，还会被下一次抓屏烧进截图。 -->
+    <ToastHost />
   </div>
 </template>
 
@@ -1236,7 +1256,7 @@ onBeforeUnmount(() => {
   position: fixed;
   inset: 0;
   cursor: crosshair;
-  opacity: 0.001;
+  opacity: 0;
   will-change: opacity;
 }
 

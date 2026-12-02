@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicIsize};
 use std::sync::{Mutex, OnceLock};
 
 use crate::ocr::OcrEngine;
@@ -89,7 +89,13 @@ pub struct AppState {
     pub capture_windows: Mutex<Vec<crate::capture::Rect>>,
     pub overlay_layout: Mutex<Vec<OverlaySlot>>,
     pub overlay_barrier: Mutex<OverlayBarrier>,
+    /// 收起后「各屏内容已刷成透明」的屏障：收齐全部遮罩的确认才认为屏上无旧帧。
+    pub overlay_blank_barrier: Mutex<OverlayBarrier>,
     pub overlays_revealed: AtomicBool,
+    /// 遮罩上可能还留着上一轮的旧帧（揭示过、前端尚未确认已刷成透明）。
+    pub overlays_stale: AtomicBool,
+    /// 按下热键那一刻的前台窗口句柄，遮罩收起后把焦点还回去。
+    pub overlay_return_focus: AtomicIsize,
     pub capture_lock: Mutex<()>,
     pub ocr_init: Mutex<()>,
     pub pins: Mutex<HashMap<String, PinImage>>,
@@ -107,7 +113,10 @@ impl AppState {
             capture_windows: Mutex::new(Vec::new()),
             overlay_layout: Mutex::new(Vec::new()),
             overlay_barrier: Mutex::new(OverlayBarrier::default()),
+            overlay_blank_barrier: Mutex::new(OverlayBarrier::default()),
             overlays_revealed: AtomicBool::new(false),
+            overlays_stale: AtomicBool::new(false),
+            overlay_return_focus: AtomicIsize::new(0),
             capture_lock: Mutex::new(()),
             ocr_init: Mutex::new(()),
             pins: Mutex::new(HashMap::new()),

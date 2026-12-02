@@ -140,6 +140,7 @@ export const api = {
       },
     }),
   cancelCapture: () => invoke<void>("cancel_capture"),
+  overlayBlanked: (seq: number, label: string) => invoke<void>("overlay_blanked", { seq, label }),
   finishCapture: (
     rect: PhysRect,
     pngBase64: string,

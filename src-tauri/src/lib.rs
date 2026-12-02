@@ -202,6 +202,7 @@ pub fn run() {
             capture::overlay_ready,
             capture::sync_capture_selection,
             capture::cancel_capture,
+            capture::overlay_blanked,
             capture::finish_capture,
             capture::write_png,
             ocr::ocr_region,

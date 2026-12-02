@@ -31,5 +31,7 @@ const view = computed(() => {
 
 <template>
   <component :is="view" v-if="view" />
-  <ToastHost />
+  <!-- 截图遮罩窗自己渲染 toast：常驻模式下窗口一直显示，App 级的 toast 会浮在桌面上
+       并被下一次快路径截图抓进图里。放进 .overlay 内才随透明度一起隐藏。 -->
+  <ToastHost v-if="!label.startsWith('capture-')" />
 </template>

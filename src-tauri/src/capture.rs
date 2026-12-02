@@ -529,6 +529,83 @@ fn monitor_layout() -> Result<Vec<MonitorMeta>, String> {
     monitor_metas(&monitors)
 }
 
+/// 常驻遮罩：空闲时窗口保持显示（内容全透明、鼠标穿透），省掉每轮 `show()` 的合成开销。
+fn resident_overlay() -> bool {
+    std::env::var_os("SNAP_PIN_RESIDENT_OVERLAY").is_some_and(|value| value != "0")
+}
+
+/// 记录按下热键那一刻的前台窗口，遮罩收起后要把焦点还回去。
+#[cfg(windows)]
+fn foreground_hwnd() -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let hwnd = unsafe { GetForegroundWindow() };
+    (!hwnd.0.is_null()).then_some(hwnd.0 as isize)
+}
+
+#[cfg(not(windows))]
+fn foreground_hwnd() -> Option<isize> {
+    None
+}
+
+#[cfg(windows)]
+fn restore_foreground(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+        SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+    let target = HWND(hwnd as *mut _);
+    unsafe {
+        // 最小化的窗口先还原，否则 SetForegroundWindow 会被直接拒掉。
+        if IsIconic(target).as_bool() {
+            let _ = ShowWindow(target, SW_RESTORE);
+        }
+        if SetForegroundWindow(target).as_bool() && GetForegroundWindow() == target {
+            return true;
+        }
+        // 前台锁是进程级条件：把本线程挂到「当前前台窗口」所在线程的输入队列上，
+        // 再置前台才会被受理；挂到目标窗口自己的线程上是无效的。
+        let current_thread = GetCurrentThreadId();
+        let foreground_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        if foreground_thread == 0 || foreground_thread == current_thread {
+            return false;
+        }
+        if !AttachThreadInput(current_thread, foreground_thread, true).as_bool() {
+            return false;
+        }
+        let _ = BringWindowToTop(target);
+        let attached = SetForegroundWindow(target).as_bool();
+        let _ = AttachThreadInput(current_thread, foreground_thread, false);
+        attached && GetForegroundWindow() == target
+    }
+}
+
+#[cfg(not(windows))]
+fn restore_foreground(_hwnd: isize) -> bool {
+    false
+}
+
+/// 当前前台窗口是否就是某个截图遮罩：是才需要把焦点还回去。
+fn overlay_is_foreground(app: &AppHandle) -> bool {
+    #[cfg(windows)]
+    {
+        let Some(foreground) = foreground_hwnd() else {
+            return false;
+        };
+        return overlay_labels(app).iter().any(|label| {
+            app.get_webview_window(label)
+                .and_then(|window| window.hwnd().ok())
+                .is_some_and(|hwnd| hwnd.0 as isize == foreground)
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        false
+    }
+}
+
 fn overlay_labels(app: &AppHandle) -> Vec<String> {
     app.webview_windows()
         .keys()
@@ -680,12 +757,25 @@ fn push_capture(app: &AppHandle, entry: Option<u128>) -> Result<(), String> {
     let seq = next_capture_seq();
     profile_at(entry, seq, "entry", None);
     profile(seq, "lock_acquired", None);
-    // 1. 遮罩当前处于可见态时才需要立即隐藏并等合成器落帧，常规路径直接抓屏。
-    let settle = state
+    // 1. 只有遮罩上可能还留着旧帧时才需要隐藏并等合成器落帧；常驻模式下窗口本就可见且内容
+    //    全透明，直接抓屏。同时记下此刻的前台窗口，遮罩收起后要把焦点还给它。
+    let stale = state
         .overlays_revealed
-        .load(std::sync::atomic::Ordering::SeqCst);
-    hide_overlay_windows(app);
-    if settle {
+        .load(std::sync::atomic::Ordering::SeqCst)
+        || state
+            .overlays_stale
+            .load(std::sync::atomic::Ordering::SeqCst);
+    // 上一轮遮罩若仍在前台（连按热键），此刻的「前台窗口」就是遮罩自己，
+    // 存下来会把焦点还给一块透明遮罩，必须跳过，保留上一条真正的外部窗口。
+    if !overlay_is_foreground(app) {
+        if let Some(foreground) = foreground_hwnd() {
+            state
+                .overlay_return_focus
+                .store(foreground, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    hide_overlay_windows(app, stale);
+    if stale {
         std::thread::sleep(std::time::Duration::from_millis(HIDE_SETTLE_MS));
     }
     // 2. 读取布局元数据并在作用域线程里并发抓屏与枚举桌面可见窗口，把耗时压到最慢单屏。
@@ -779,7 +869,9 @@ fn push_capture(app: &AppHandle, entry: Option<u128>) -> Result<(), String> {
     ensure_overlays_for_metas(app, &metas)?;
     profile(seq, "validate_end", None);
 
-    // 4. 重置多屏同步屏障，先唤醒遮罩窗口以激活 GPU 合成器（视觉仍为透明），再派发 capture-start。
+    // 4. 重置多屏同步屏障，先派发 capture-start 再唤醒遮罩窗口。
+    // 两者都走 UI 线程：若先唤醒，抓屏窗口操作会占住主线程 40ms 以上，事件投递排在其后；
+    // 先派发可让前端在窗口操作期间就开始收取像素。
     let barrier_labels: Vec<String> = jobs
         .iter()
         .map(|(monitor, ..)| format!("{CAPTURE_PREFIX}{monitor}"))
@@ -787,9 +879,6 @@ fn push_capture(app: &AppHandle, entry: Option<u128>) -> Result<(), String> {
     if let Ok(mut barrier) = state.overlay_barrier.lock() {
         barrier.reset(seq, barrier_labels.iter().cloned());
     }
-    let wake_app = app.clone();
-    let wake_labels = barrier_labels;
-    let _ = app.run_on_main_thread(move || wake_overlays_for_paint(&wake_app, &wake_labels));
     for (monitor, width, height, scale, origin_x, origin_y) in &jobs {
         let index = monitor.parse().ok();
         profile(seq, "dispatch_begin", index);
@@ -809,6 +898,27 @@ fn push_capture(app: &AppHandle, entry: Option<u128>) -> Result<(), String> {
         );
         profile(seq, "dispatch_end", index);
     }
+    let wake_app = app.clone();
+    let wake_labels = barrier_labels;
+    // 闭包在主线程排队执行，可能晚于本轮取消或揭示：此时再 show + 鼠标穿透会让遮罩重现或不可拖选，
+    // 因此执行时重新校验会话仍有效且尚未揭示。
+    let _ = app.run_on_main_thread(move || {
+        if !is_seq_active(&wake_app, seq) {
+            return;
+        }
+        let revealed = wake_app
+            .try_state::<AppState>()
+            .map(|state| {
+                state
+                    .overlays_revealed
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .unwrap_or(false);
+        if revealed {
+            return;
+        }
+        wake_overlays_for_paint(&wake_app, &wake_labels);
+    });
 
     // 5. 遮罩揭示后再兜底抢焦点，避免极快按 Esc 后把隐藏窗口拉回焦点。
     let focus_app = app.clone();
@@ -859,7 +969,10 @@ fn wake_overlays_for_paint(app: &AppHandle, labels: &[String]) {
     for label in labels {
         if let Some(window) = app.get_webview_window(label) {
             let _ = window.set_ignore_cursor_events(true);
-            let _ = window.show();
+            // 常驻遮罩本来就可见，再 show 一次只会白白触发合成器重传纹理。
+            if !matches!(window.is_visible(), Ok(true)) {
+                let _ = window.show();
+            }
             let _ = window.set_always_on_top(true);
         }
     }
@@ -872,6 +985,13 @@ fn reveal_all_overlays(app: &AppHandle, seq: u64, labels: &[String]) {
         state
             .overlays_revealed
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        state
+            .overlays_stale
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // 本轮要收齐每个遮罩的「已刷透明」确认，才认为屏上无旧帧。
+        if let Ok(mut barrier) = state.overlay_blank_barrier.lock() {
+            barrier.reset(seq, labels.iter().cloned());
+        }
     }
     for label in labels {
         if let Some(window) = app.get_webview_window(label) {
@@ -889,12 +1009,20 @@ fn reveal_all_overlays(app: &AppHandle, seq: u64, labels: &[String]) {
     profile(seq, "reveal_end", None);
 }
 
-/// 隐藏所有遮罩窗口并清空后端会话（不通知前端清理，用于新一轮抓屏前）。
-fn hide_overlay_windows(app: &AppHandle) {
+/// 收起所有遮罩并清空后端会话（不通知前端清理，用于新一轮抓屏前）。
+///
+/// `force_hide` 为真表示遮罩上可能还有旧帧：必须真正隐藏并等合成器落帧。
+/// 否则常驻模式下窗口保持可见，只把鼠标穿透打开。
+fn hide_overlay_windows(app: &AppHandle, force_hide: bool) {
     if let Some(state) = app.try_state::<AppState>() {
         state
             .overlays_revealed
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        if force_hide {
+            state
+                .overlays_stale
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         if let Ok(mut captures) = state.captures.lock() {
             captures.clear();
         }
@@ -904,22 +1032,48 @@ fn hide_overlay_windows(app: &AppHandle) {
         if let Ok(mut barrier) = state.overlay_barrier.lock() {
             barrier.clear();
         }
+        // 上一轮还在路上的透明确认一律作废，避免它替新一轮清掉 stale。
+        if let Ok(mut barrier) = state.overlay_blank_barrier.lock() {
+            barrier.clear();
+        }
     }
+    let hide = force_hide || !resident_overlay();
     for label in overlay_labels(app) {
         if let Some(window) = app.get_webview_window(&label) {
-            let _ = window.set_ignore_cursor_events(false);
-            let _ = window.hide();
+            if hide {
+                let _ = window.set_ignore_cursor_events(false);
+                let _ = window.hide();
+            } else {
+                let _ = window.set_ignore_cursor_events(true);
+            }
         }
     }
 }
 
 /// 先刷一帧透明并释放前端大图内存，60ms 后再真正 hide 窗口，防止下次唤醒闪出旧帧。
+///
+/// 常驻模式下窗口不隐藏：此时必须把焦点还给按下热键前的窗口，否则这块全屏透明遮罩
+/// 会继续持有键盘焦点，用户后续输入全部落空。
 pub fn hide_overlays(app: &AppHandle) -> Result<(), String> {
     let seq = CAPTURE_SEQ.load(std::sync::atomic::Ordering::SeqCst);
+    let labels = overlay_labels(app);
+    let mut keep_visible = false;
     if let Some(state) = app.try_state::<AppState>() {
         state
             .overlays_revealed
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        if resident_overlay() {
+            // 遮罩不是前台时没有焦点风险，直接留着（这才是常驻模式省掉 show() 的地方）；
+            // 它是前台就必须把焦点还回去，还不了宁可隐藏，绝不让透明遮罩继续吞键盘。
+            keep_visible = if overlay_is_foreground(app) {
+                let saved = state
+                    .overlay_return_focus
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                saved != 0 && restore_foreground(saved)
+            } else {
+                true
+            };
+        }
         if let Ok(mut captures) = state.captures.lock() {
             captures.clear();
         }
@@ -929,8 +1083,12 @@ pub fn hide_overlays(app: &AppHandle) -> Result<(), String> {
         if let Ok(mut barrier) = state.overlay_barrier.lock() {
             barrier.clear();
         }
+        // 窗口留着时 stale 只能靠确认清：按屏重置屏障，收齐后才认为屏上无旧帧。
+        if let Ok(mut barrier) = state.overlay_blank_barrier.lock() {
+            barrier.reset(seq, labels.iter().cloned());
+        }
     }
-    for label in overlay_labels(app) {
+    for label in labels {
         if let Some(window) = app.get_webview_window(&label) {
             let _ = window.set_ignore_cursor_events(true);
         }
@@ -943,22 +1101,36 @@ pub fn hide_overlays(app: &AppHandle) -> Result<(), String> {
     let handle = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(60));
-        let still_idle = CAPTURE_SEQ.load(std::sync::atomic::Ordering::SeqCst) == seq
-            && handle
-                .try_state::<AppState>()
-                .and_then(|state| state.captures.lock().ok().map(|c| c.is_empty()))
-                .unwrap_or(false);
-        if !still_idle {
+        if keep_visible {
+            // 窗口留着，前端刷成透明后回报 overlay_blanked 才清 stale。
             return;
         }
         let app_ref = handle.clone();
         let _ = handle.run_on_main_thread(move || {
+            // 校验必须在闭包真正执行时做：等待这 60ms 期间用户可能已经按下热键，
+            // 此时新一轮可能正靠常驻快路径抓屏，旧闭包不得把它的窗口藏掉。
+            let Some(state) = app_ref.try_state::<AppState>() else {
+                return;
+            };
+            let still_idle = CAPTURE_SEQ.load(std::sync::atomic::Ordering::SeqCst) == seq
+                && state
+                    .captures
+                    .lock()
+                    .map(|captures| captures.is_empty())
+                    .unwrap_or(false);
+            if !still_idle {
+                return;
+            }
             for label in overlay_labels(&app_ref) {
                 if let Some(window) = app_ref.get_webview_window(&label) {
                     let _ = window.hide();
                     let _ = window.set_ignore_cursor_events(false);
                 }
             }
+            // 隐藏落定之后才清 stale：屏上确实没有旧帧了，下一轮才能走快路径。
+            state
+                .overlays_stale
+                .store(false, std::sync::atomic::Ordering::SeqCst);
         });
     });
     Ok(())
@@ -1135,6 +1307,31 @@ pub fn cancel_capture(app: AppHandle) -> Result<(), String> {
     hide_overlays(&app)
 }
 
+/// 某个遮罩的前端把内容刷成全透明后回报。
+///
+/// 必须收齐本轮每个遮罩的确认才认为屏上无旧帧：只改 DOM 不等于桌面已合成，
+/// 任一屏没确认就保留 stale，下一轮继续走隐藏 + 沉降，宁慢不脏。
+#[tauri::command]
+pub fn overlay_blanked(app: AppHandle, seq: u64, label: String) -> Result<(), String> {
+    if CAPTURE_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq {
+        return Ok(());
+    }
+    let Some(state) = app.try_state::<AppState>() else {
+        return Ok(());
+    };
+    let all_blank = state
+        .overlay_blank_barrier
+        .lock()
+        .map(|mut barrier| barrier.mark_ready(seq, &label).is_some())
+        .unwrap_or(false);
+    if all_blank {
+        state
+            .overlays_stale
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    Ok(())
+}
+
 fn desktop_pin_origin(rect: Rect) -> PhysicalPosition<i32> {
     PhysicalPosition::new(
         rect.x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
@@ -1277,6 +1474,15 @@ pub async fn finish_capture(
         Vec::new()
     };
 
+    // pin 必须先收起遮罩并把焦点还给原窗口，再建贴图窗口：顺序反过来的话，
+    // 交还焦点会把刚建好的贴图窗口踢到后台。
+    // copy / save 不提前收：它们可能失败（剪贴板被占用、磁盘满），提前收会把选区一起丢掉，
+    // 用户连重试的机会都没有。
+    let hide_first = action == "pin";
+    if hide_first {
+        hide_overlays(&app)?;
+    }
+
     match action.as_str() {
         "copy" => clipboard::set_rgba(&annotated)?,
         "save" => {
@@ -1300,12 +1506,17 @@ pub async fn finish_capture(
                 )
             })
             .await
-            .map_err(|e| format!("创建贴图任务异常：{e}"))??;
+            .map_err(|e| format!("创建贴图任务异常：{e}"))?
+            .map_err(|e| format!("创建贴图窗口失败，需要重新截图：{e}"))?;
         }
         _ => {}
     }
 
-    hide_overlays(&app)
+    if !hide_first {
+        hide_overlays(&app)?;
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
