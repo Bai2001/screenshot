@@ -68,9 +68,17 @@ export function physicalToCss(v: number, dpr: number): number {
   return v / d;
 }
 
-/** 点是否落在矩形内。 */
+/** 点是否落在矩形内（标注命中用：右/下边界像素算在框内）。 */
 export function pointInRect(rect: PhysRect, x: number, y: number): boolean {
   return x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h;
+}
+
+/**
+ * 自动命中用的半开边界：右/下边界像素归相邻矩形。
+ * 两块屏共享一条边时，接缝上那个像素只命中右边/下边那块，不会同时命中左边一块。
+ */
+export function pointInRectHalfOpen(rect: PhysRect, x: number, y: number): boolean {
+  return x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h;
 }
 
 /**
@@ -84,10 +92,10 @@ export function findWindowAtPoint(
   y: number,
 ): PhysRect | null {
   for (const win of windows) {
-    if (pointInRect(win, x, y)) return win;
+    if (pointInRectHalfOpen(win, x, y)) return win;
   }
   for (const mon of monitors) {
-    if (pointInRect(mon, x, y)) return mon;
+    if (pointInRectHalfOpen(mon, x, y)) return mon;
   }
   return null;
 }

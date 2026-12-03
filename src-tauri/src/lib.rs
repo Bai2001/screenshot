@@ -199,6 +199,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             capture::get_capture_raw,
             capture::get_capture_meta,
+            capture::get_component_chain,
             capture::overlay_ready,
             capture::sync_capture_selection,
             capture::cancel_capture,

@@ -9,6 +9,8 @@ use tauri::{
 use crate::clipboard;
 use crate::state::{AppState, CaptureSession, OverlaySlot};
 
+mod component_pick;
+
 pub const CAPTURE_PREFIX: &str = "capture-";
 
 /// 单个显示器的桌面物理矩形（用于前端跨屏坐标映射与同步）。
@@ -144,6 +146,17 @@ pub struct Rect {
     pub y: i64,
     pub w: i64,
     pub h: i64,
+}
+
+/// 快照里的一个顶层窗口：只在前端投影 `rect`，句柄与进程 ID 留在后端做身份复核。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowTarget {
+    /// 裁剪到虚拟桌面后的矩形（命中测试与前端兜底都用它）。
+    pub rect: Rect,
+    /// 未裁剪的 DWM 边框：控件链查询前用它复核窗口没有移动。
+    pub raw: Rect,
+    pub hwnd: isize,
+    pub pid: u32,
 }
 
 /// PNG 编码：固定用「快速压缩 + Sub 过滤」。
@@ -345,7 +358,7 @@ fn desktop_bounding_rect(metas: &[MonitorMeta]) -> Rect {
 mod win_windows {
     use core::ffi::c_void;
 
-    use super::{Rect, clip_window_to_desktop};
+    use super::{Rect, WindowTarget, clip_window_to_desktop};
 
     type HWND = *mut c_void;
     type BOOL = i32;
@@ -376,6 +389,8 @@ mod win_windows {
         ) -> BOOL;
         fn IsWindowVisible(hwnd: HWND) -> BOOL;
         fn IsIconic(hwnd: HWND) -> BOOL;
+        fn IsWindow(hwnd: HWND) -> BOOL;
+        fn GetWindowThreadProcessId(hwnd: HWND, l_process_id: *mut u32) -> u32;
         fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> BOOL;
         fn GetClassNameW(hwnd: HWND, lp_class_name: *mut u16, n_max_count: i32) -> i32;
         fn GetWindowTextW(hwnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
@@ -394,7 +409,7 @@ mod win_windows {
 
     struct EnumContext {
         desktop: Rect,
-        windows: Vec<Rect>,
+        windows: Vec<WindowTarget>,
     }
 
     fn read_wide_string<F: FnOnce(&mut [u16]) -> i32>(filler: F) -> String {
@@ -466,8 +481,34 @@ mod win_windows {
             return 1;
         }
 
+        let Some(raw) = raw_frame(hwnd) else {
+            return 1;
+        };
+        let Some(clipped) = clip_window_to_desktop(raw, ctx.desktop) else {
+            return 1;
+        };
+        // 同框窗口只保留 Z 序最靠前的那个（枚举按 Z 序自顶向下）。
+        if ctx.windows.last().map(|target| &target.rect) == Some(&clipped) {
+            return 1;
+        }
+        // 进程 ID 拿不到说明窗口正在销毁（枚举期竞态）：跳过，别让 pid=0 的条目
+        // 在控件查询的身份复核里永远匹配不上。
+        let Some(pid) = process_id(hwnd as isize) else {
+            return 1;
+        };
+        ctx.windows.push(WindowTarget {
+            rect: clipped,
+            raw,
+            hwnd: hwnd as isize,
+            pid,
+        });
+        1
+    }
+
+    /// 读窗口的 DWM 实际边框（不含隐形阴影边），失败回退 `GetWindowRect`。
+    fn raw_frame(hwnd: HWND) -> Option<Rect> {
         let mut frame = RECT::default();
-        // SAFETY: `frame` 为合法对齐的 `RECT`，优先读 DWM 不含隐形阴影边的实际边框，失败再回退 `GetWindowRect`。
+        // SAFETY: `frame` 为合法对齐的 `RECT`，输出缓冲区大小精确为 `size_of::<RECT>()`。
         let dwm_ok = unsafe {
             DwmGetWindowAttribute(
                 hwnd,
@@ -477,24 +518,17 @@ mod win_windows {
             )
         } == 0;
         if !dwm_ok && unsafe { GetWindowRect(hwnd, &mut frame) } == 0 {
-            return 1;
+            return None;
         }
-
-        let raw = Rect {
+        Some(Rect {
             x: i64::from(frame.left),
             y: i64::from(frame.top),
             w: i64::from(frame.right) - i64::from(frame.left),
             h: i64::from(frame.bottom) - i64::from(frame.top),
-        };
-        if let Some(clipped) = clip_window_to_desktop(raw, ctx.desktop) {
-            if ctx.windows.last() != Some(&clipped) {
-                ctx.windows.push(clipped);
-            }
-        }
-        1
+        })
     }
 
-    pub fn enumerate(desktop: Rect) -> Vec<Rect> {
+    pub fn enumerate(desktop: Rect) -> Vec<WindowTarget> {
         let mut ctx = EnumContext {
             desktop,
             windows: Vec::with_capacity(32),
@@ -505,9 +539,32 @@ mod win_windows {
         }
         ctx.windows
     }
+
+    /// 句柄是否仍指向一个真实窗口。
+    pub fn is_window(hwnd: isize) -> bool {
+        hwnd != 0
+            // SAFETY: 标准句柄查询，无效句柄安全返回 0。
+            && unsafe { IsWindow(hwnd as HWND) } != 0
+    }
+
+    /// 窗口当前所属进程 ID；句柄失效时返回 `None`。
+    pub fn process_id(hwnd: isize) -> Option<u32> {
+        let mut pid: u32 = 0;
+        // SAFETY: 与 `is_window` 同一套标准句柄查询，输出缓冲区是合法 `u32`。
+        let thread = unsafe { GetWindowThreadProcessId(hwnd as HWND, &mut pid) };
+        (thread != 0 && pid != 0).then_some(pid)
+    }
+
+    /// 窗口当前未裁剪的边框：与快照里的 `raw` 比较即可判断它有没有移位。
+    pub fn frame_rect(hwnd: isize) -> Option<Rect> {
+        if hwnd == 0 {
+            return None;
+        }
+        raw_frame(hwnd as HWND)
+    }
 }
 
-fn enumerate_visible_windows(metas: &[MonitorMeta]) -> Vec<Rect> {
+fn enumerate_visible_windows(metas: &[MonitorMeta]) -> Vec<WindowTarget> {
     let desktop = desktop_bounding_rect(metas);
     if desktop.w <= 0 || desktop.h <= 0 {
         return Vec::new();
@@ -552,8 +609,8 @@ fn restore_foreground(hwnd: isize) -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-        SetForegroundWindow, ShowWindow, SW_RESTORE,
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE,
+        SetForegroundWindow, ShowWindow,
     };
     let target = HWND(hwnd as *mut _);
     unsafe {
@@ -848,8 +905,10 @@ fn push_capture(app: &AppHandle, entry: Option<u128>) -> Result<(), String> {
         }
     }
     if let Ok(mut stored_windows) = state.capture_windows.lock() {
-        *stored_windows = windows.clone();
+        *stored_windows = Some((seq, windows.clone()));
     }
+    // 前端只拿矩形：句柄与进程 ID 留在后端复核窗口身份。
+    let window_rects: Vec<Rect> = windows.iter().map(|target| target.rect).collect();
     let monitors: Vec<MonitorRect> = jobs
         .iter()
         .map(
@@ -893,7 +952,7 @@ fn push_capture(app: &AppHandle, entry: Option<u128>) -> Result<(), String> {
                 origin_x: *origin_x,
                 origin_y: *origin_y,
                 monitors: monitors.clone(),
-                windows: windows.clone(),
+                windows: window_rects.clone(),
             },
         );
         profile(seq, "dispatch_end", index);
@@ -1027,7 +1086,7 @@ fn hide_overlay_windows(app: &AppHandle, force_hide: bool) {
             captures.clear();
         }
         if let Ok(mut windows) = state.capture_windows.lock() {
-            windows.clear();
+            *windows = None;
         }
         if let Ok(mut barrier) = state.overlay_barrier.lock() {
             barrier.clear();
@@ -1078,7 +1137,7 @@ pub fn hide_overlays(app: &AppHandle) -> Result<(), String> {
             captures.clear();
         }
         if let Ok(mut windows) = state.capture_windows.lock() {
-            windows.clear();
+            *windows = None;
         }
         if let Ok(mut barrier) = state.overlay_barrier.lock() {
             barrier.clear();
@@ -1251,7 +1310,11 @@ pub fn get_capture_meta(app: AppHandle, monitor: String) -> Result<CaptureStart,
     let windows = state
         .capture_windows
         .lock()
-        .map(|w| w.clone())
+        .ok()
+        .and_then(|snapshot| {
+            let (stored_seq, targets) = snapshot.as_ref()?;
+            (*stored_seq == seq).then(|| targets.iter().map(|target| target.rect).collect())
+        })
         .unwrap_or_default();
     Ok(CaptureStart {
         seq,
@@ -1263,6 +1326,20 @@ pub fn get_capture_meta(app: AppHandle, monitor: String) -> Result<CaptureStart,
         monitors,
         windows,
     })
+}
+
+/// 读取指针所在窗口的控件链：由深到浅，末尾是冻结时的窗口矩形。
+///
+/// 只读几何信息：不取文本、不执行控件动作。桌面、非 Windows、会话过期或窗口已移位时
+/// 返回空数组，由前端保留窗口/显示器兜底。
+#[tauri::command]
+pub async fn get_component_chain(
+    app: AppHandle,
+    seq: u64,
+    x: i64,
+    y: i64,
+) -> Result<Vec<Rect>, String> {
+    Ok(component_pick::query_at(&app, seq, x, y).await)
 }
 
 /// 前端遮罩暗底就绪后汇报：集齐本轮全部遮罩后一次性统一显示，避免各屏先后闪烁。

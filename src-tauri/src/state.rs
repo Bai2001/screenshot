@@ -86,7 +86,8 @@ pub struct PinImage {
 
 pub struct AppState {
     pub captures: Mutex<HashMap<String, CaptureSession>>,
-    pub capture_windows: Mutex<Vec<crate::capture::Rect>>,
+    /// 本轮顶层窗口快照（序号 + 目标），控件链查询据此确认会话与窗口身份。
+    pub capture_windows: Mutex<Option<(u64, Vec<crate::capture::WindowTarget>)>>,
     pub overlay_layout: Mutex<Vec<OverlaySlot>>,
     pub overlay_barrier: Mutex<OverlayBarrier>,
     /// 收起后「各屏内容已刷成透明」的屏障：收齐全部遮罩的确认才认为屏上无旧帧。
@@ -110,7 +111,7 @@ impl AppState {
     pub fn new(capture_hotkey: String) -> Self {
         Self {
             captures: Mutex::new(HashMap::new()),
-            capture_windows: Mutex::new(Vec::new()),
+            capture_windows: Mutex::new(None),
             overlay_layout: Mutex::new(Vec::new()),
             overlay_barrier: Mutex::new(OverlayBarrier::default()),
             overlay_blank_barrier: Mutex::new(OverlayBarrier::default()),

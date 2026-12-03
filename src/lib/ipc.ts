@@ -105,6 +105,9 @@ function ipcRect(rect: PhysRect): PhysRect {
 
 export const api = {
   getCaptureMeta: (monitor: string) => invoke<CaptureStart>("get_capture_meta", { monitor }),
+  // 坐标是桌面物理像素：后端按半开边界从本轮窗口快照里找目标，识别不了就返回空数组。
+  getComponentChain: (seq: number, x: number, y: number) =>
+    invoke<PhysRect[]>("get_component_chain", { seq, x: Math.round(x), y: Math.round(y) }),
   getCaptureRaw: async (
     monitor: string,
     seq: number,

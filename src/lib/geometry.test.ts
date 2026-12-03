@@ -168,6 +168,14 @@ describe("findWindowAtPoint", () => {
   it("超出所有显示器范围返回 null", () => {
     expect(findWindowAtPoint([topWin, backWin], monitors, -100, 500)).toBeNull();
   });
+
+  it("两屏接缝上的像素只命中右屏", () => {
+    const longWin = { x: 100, y: 0, w: 3800, h: 400 };
+    // 1920 是左屏的右边界（半开区间之外）、右屏的起点。
+    expect(findWindowAtPoint([longWin], monitors, 1919, 200)).toEqual(longWin);
+    expect(findWindowAtPoint([], monitors, 1920, 200)).toEqual(monitors[1]);
+    expect(findWindowAtPoint([], monitors, 1919, 200)).toEqual(monitors[0]);
+  });
 });
 
 describe("placeToolbarNearSelection", () => {

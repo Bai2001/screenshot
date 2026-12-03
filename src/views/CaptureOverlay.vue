@@ -34,8 +34,10 @@ import {
   normalizeRect,
   placeToolbarNearSelection,
   pointInRect,
+  pointInRectHalfOpen,
   type PhysRect,
 } from "../lib/geometry";
+import { ComponentPicker, type PickPoint } from "../lib/componentPick";
 import {
   DEFAULT_HOTKEYS,
   isCtrlCShortcut,
@@ -178,6 +180,113 @@ function sameRect(a: PhysRect | null, b: PhysRect | null): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
   return a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
+}
+
+/** 指针停在原地这么久才重新细化一次，用来在已确认的控件内部继续下探更小的热点。 */
+const COMPONENT_PICK_SETTLE_MS = 120;
+
+const componentPicker = new ComponentPicker();
+let settleTimer = 0;
+let pickTarget: PickPoint | null = null;
+let pointerPoint: PickPoint | null = null;
+
+/** 撤销待办并让在途回复失效（按下、离开、会话结束、别屏已选）。 */
+function cancelComponentPick(): void {
+  if (settleTimer !== 0) clearTimeout(settleTimer);
+  settleTimer = 0;
+  pickTarget = null;
+  componentPicker.invalidate();
+}
+
+function canPick(): boolean {
+  return revealed.value && !selection.value && !drag.value && !busy.value && !textInput.value;
+}
+
+/** 当前链里包含该点的框（从当前层级往浅处找）；没有就返回 null，交回窗口/显示器兜底。 */
+function componentHoverAt(point: PickPoint): PhysRect | null {
+  return componentPicker.containing(point);
+}
+
+/** 刷新悬停框：优先已确认的控件，其次窗口，最后所在显示器。 */
+function applyHoverRect(point: PickPoint): void {
+  const next =
+    componentHoverAt(point) ??
+    findWindowAtPoint(windows.value, monitors.value.map(monitorRect), point.x, point.y);
+  if (sameRect(next, hoverRect.value)) return;
+  hoverRect.value = next;
+  redraw();
+}
+
+/** 停稳后重新问一次同一个点，把已确认控件内部更小的热点找出来。 */
+function armSettleTimer(): void {
+  if (settleTimer !== 0) clearTimeout(settleTimer);
+  settleTimer = window.setTimeout(() => {
+    settleTimer = 0;
+    if (!canPick() || !pointerPoint) return;
+    pickTarget = pointerPoint;
+    // 有查询在飞就别清坐标记忆：清掉会让刚回来的有效回复被判过期，白等一轮。
+    if (componentPicker.busy) return;
+    componentPicker.allowRequery();
+    void requestComponentChain();
+  }, COMPONENT_PICK_SETTLE_MS);
+}
+
+/**
+ * 指针移到某个点：立刻问后端，不再攒 40ms。
+ *
+ * 指针还在已确认控件的框里就不问，等停稳再补一次，避免为每个像素打一次原生查询；
+ * 一屏只允许一个在途查询，移动中新的点覆盖旧的待查点。
+ */
+function scheduleComponentPick(point: PickPoint): void {
+  if (!canPick() || lastSeq === 0) return;
+  pointerPoint = point;
+  componentPicker.notePointer(point);
+  const deepest = componentPicker.deepest;
+  if (deepest && pointInRectHalfOpen(deepest, point.x, point.y)) {
+    // 这个像素已经问过了就不再排细化，避免指针不动时每 120ms 打一次原生查询。
+    if (!componentPicker.requestedAt(point)) armSettleTimer();
+    return;
+  }
+  pickTarget = point;
+  // 指针已经离开这片控件：之前排的停稳细化作废，免得它稍后清掉在途查询的坐标记忆。
+  if (settleTimer !== 0) {
+    clearTimeout(settleTimer);
+    settleTimer = 0;
+  }
+  if (!componentPicker.busy) void requestComponentChain();
+}
+
+/** 结果回来后如果还有更新的待查点，接着查那一个。 */
+function flushPendingPick(): void {
+  if (!pickTarget || componentPicker.busy || !canPick()) return;
+  if (componentPicker.requestedAt(pickTarget)) {
+    pickTarget = null;
+    return;
+  }
+  void requestComponentChain();
+}
+
+async function requestComponentChain(): Promise<void> {
+  const point = pickTarget;
+  pickTarget = null;
+  if (!point) {
+    flushPendingPick();
+    return;
+  }
+  if (!canPick() || lastSeq === 0) return;
+  const seq = lastSeq;
+  const token = componentPicker.beginRequest(seq, point);
+  if (token === null) return;
+  try {
+    const rects = await api.getComponentChain(seq, point.x, point.y);
+    // 移动中回复可能对应上一个像素，按当前指针重新落一次悬停框。
+    if (componentPicker.accept(token, seq, point, rects)) applyHoverRect(pointerPoint ?? point);
+  } catch {
+    // 后端出错就当作这一次没有控件：作废待办，保留窗口兜底。
+    componentPicker.invalidate();
+  } finally {
+    flushPendingPick();
+  }
 }
 
 const ocrOrigin = computed<PhysRect | null>(() => {
@@ -470,6 +579,10 @@ function releasePointer(pointerId: number): void {
 function onPointerDown(event: PointerEvent): void {
   if (event.button !== 0 || busy.value) return;
   const point = toPhysical(event);
+  // 从按下的这一刻起，预览就定格了：撤销待办，等不再移动也不会换成别的框。
+  const local: PickPoint = { x: Math.floor(point.x), y: Math.floor(point.y) };
+  pointerPoint = local;
+  cancelComponentPick();
 
   if (textInput.value) {
     event.preventDefault();
@@ -500,9 +613,14 @@ function onPointerDown(event: PointerEvent): void {
   redoStack.value = [];
   resetOcr();
   const hadSelection = Boolean(selection.value);
+  // 只认“此刻看到且真的包含落点”的那个框；没有就退回窗口命中，不在松开时偷换成控件。
+  const visibleHover =
+    hoverRect.value && pointInRectHalfOpen(hoverRect.value, local.x, local.y)
+      ? hoverRect.value
+      : null;
   const candidate =
-    hoverRect.value ??
-    findWindowAtPoint(windows.value, monitors.value.map(monitorRect), point.x, point.y);
+    visibleHover ??
+    findWindowAtPoint(windows.value, monitors.value.map(monitorRect), local.x, local.y);
   selectionOwner.value = monitor;
   selectionDragging.value = false;
   selection.value = null;
@@ -565,16 +683,10 @@ function onPointerMove(event: PointerEvent): void {
           .setFocus()
           .catch(() => {});
       }
-      const hit = findWindowAtPoint(
-        windows.value,
-        monitors.value.map(monitorRect),
-        point.x,
-        point.y,
-      );
-      if (!sameRect(hit, hoverRect.value)) {
-        hoverRect.value = hit;
-        redraw();
-      }
+      const local: PickPoint = { x: Math.floor(point.x), y: Math.floor(point.y) };
+      // 兜底框与控件框都按当前指针重落：查询在飞时也不留不含指针的旧框。
+      applyHoverRect(local);
+      scheduleComponentPick(local);
     }
     return;
   }
@@ -608,11 +720,32 @@ function onPointerMove(event: PointerEvent): void {
 function onPointerLeave(): void {
   if (!drag.value) {
     picker.value = null;
+    cancelComponentPick();
+    pointerPoint = null;
     if (!selection.value && hoverRect.value !== null) {
       hoverRect.value = null;
       redraw();
     }
   }
+}
+
+/** 滚轮只在控件链上切层级：水平滚动、Ctrl+滚轮和标注态一律不接管。 */
+function onWheel(event: WheelEvent): void {
+  if (!revealed.value || selection.value || drag.value || busy.value || textInput.value) return;
+  if (event.ctrlKey || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+  // 决定接管后就吞掉事件：零碎像素的累积事件也要挡住，否则遮罩会漏出 WebView 的默认滚动。
+  event.preventDefault();
+  const rect = componentPicker.wheelEvent(event.deltaY, event.deltaMode);
+  if (!rect) return;
+  // 指针刚离开控件、细化查询还没回来时，链上层的框可能已经不含指针：退回兜底而不是显示旧框。
+  if (pointerPoint && pointInRectHalfOpen(rect, pointerPoint.x, pointerPoint.y)) {
+    if (!sameRect(rect, hoverRect.value)) {
+      hoverRect.value = rect;
+      redraw();
+    }
+    return;
+  }
+  if (pointerPoint) applyHoverRect(pointerPoint);
 }
 
 function onPointerUp(event?: PointerEvent): void {
@@ -969,6 +1102,10 @@ async function beginSession(start: CaptureStart): Promise<void> {
   // 连按热键会并发多轮抓屏：迟到的旧会话直接忽略，避免覆盖正在进行的新会话。
   if (start.seq < lastSeq) return;
   lastSeq = start.seq;
+  // 新会话：旧会话的控件链、待办和在途回复全部作废。
+  cancelComponentPick();
+  componentPicker.reset(start.seq);
+  pointerPoint = null;
   const profile = profileCapture
     ? (pendingProfile = { seq: start.seq, start: epochMs() } as NonNullable<typeof pendingProfile>)
     : undefined;
@@ -1038,6 +1175,8 @@ async function beginSession(start: CaptureStart): Promise<void> {
 function releaseMemory(clearSeq: number): void {
   if (clearSeq < lastSeq) return;
   cancelScheduledSync();
+  cancelComponentPick();
+  pointerPoint = null;
   frozenPixels = null;
   frozenWidth = 0;
   frozenHeight = 0;
@@ -1095,6 +1234,9 @@ onMounted(async () => {
     (event) => {
       const payload = event.payload;
       if (payload.seq !== lastSeq || payload.owner === monitor) return;
+      // 别的屏已经有选区或正在拖动：本屏的悬停与控件链都失去意义。
+      cancelComponentPick();
+      pointerPoint = null;
       if (selectionOwner.value !== payload.owner || payload.dragging) {
         textInput.value = null;
         resetOcr();
@@ -1146,6 +1288,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKeyDown);
   window.removeEventListener("storage", onStorageChange);
   cancelScheduledSync();
+  cancelComponentPick();
   unlisten?.();
 });
 </script>
@@ -1163,6 +1306,7 @@ onBeforeUnmount(() => {
       @pointerleave="onPointerLeave"
       @pointerup="onPointerUp"
       @pointercancel="onPointerUp"
+      @wheel="onWheel"
     />
 
     <OcrTextLayer
@@ -1217,9 +1361,9 @@ onBeforeUnmount(() => {
         @cancel="cancel"
       />
       <div class="hint">
-        单击选中窗口或拖拽框选 · {{ hotkeys.copy }} / Enter 复制 · {{ hotkeys.save }} 保存 ·
-        {{ hotkeys.pin }} 贴图 · {{ hotkeys.ocrCopy }} OCR复制 · {{ hotkeys.undo }} 撤销 ·
-        {{ hotkeys.cancel }} 取消
+        单击选中控件/窗口或拖拽框选 · 滚轮切换层级 · {{ hotkeys.copy }} / Enter 复制 ·
+        {{ hotkeys.save }} 保存 · {{ hotkeys.pin }} 贴图 · {{ hotkeys.ocrCopy }} OCR复制 ·
+        {{ hotkeys.undo }} 撤销 · {{ hotkeys.cancel }} 取消
       </div>
     </div>
 
