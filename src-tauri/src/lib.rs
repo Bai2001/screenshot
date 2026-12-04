@@ -255,6 +255,11 @@ pub fn run() {
                 }
             });
 
+            // 空闲巡检：显示器休眠/扩展屏掉线后 Windows 会挪动遮罩窗口，若等到按热键
+            // 那一刻才重建，首次截图要多付一次销毁 + 建窗 + 页面冷启动。巡检把这件事
+            // 提前到空闲时完成，热键路径保持温热。
+            capture::spawn_overlay_watchdog(handle.clone());
+
             // OCR 引擎同理：启动后后台加载（首次含 21MB 模型下载），
             // 避免第一次点「OCR」干等十几秒。
             let ocr_app = handle.clone();

@@ -760,32 +760,11 @@ fn ensure_overlays_locked(app: &AppHandle) -> Result<Vec<MonitorMeta>, String> {
 }
 
 fn ensure_overlays_for_metas(app: &AppHandle, metas: &[MonitorMeta]) -> Result<(), String> {
-    let slots = layout_slots(metas);
-    let mut want: Vec<String> = metas
-        .iter()
-        .map(|meta| format!("{CAPTURE_PREFIX}{}", meta.index))
-        .collect();
-    want.sort();
-    let mut have = overlay_labels(app);
-    have.sort();
-    let layout_matches = app
-        .state::<AppState>()
-        .overlay_layout
-        .lock()
-        .map(|current| *current == slots)
-        .unwrap_or(false);
-    // 光比对枚举布局不够：副屏从桌面拓扑里消失时（RDP 单屏接入、显示器断电、
-    // 切换「仅电脑屏幕」），Windows 会把这个屏的遮罩窗口收回主屏；拓扑恢复后枚举
-    // 结果与缓存布局一模一样，只看这两项会误判「无需处理」而直接返回，副屏遮罩就
-    // 一直叠在主屏上 —— 表现为「只有主屏有遮罩，重启软件才恢复」。
-    //
-    // 必须重建而不是原地 set_position/set_size：跨屏搬迁后 WebView2 的缩放上下文
-    // 仍是旧屏的，窗口几何改对了但冻结帧会画成错误比例。重建让 webview 直接在新的
-    // 显示器上创建，与启动时的路径一致。
-    if have == want && layout_matches && overlays_geometry_matches(app, metas) {
+    if overlays_in_sync(app, metas) {
         return Ok(());
     }
-
+    let slots = layout_slots(metas);
+    let have = overlay_labels(app);
     for label in have {
         if let Some(window) = app.get_webview_window(&label) {
             let _ = window.destroy();
@@ -798,7 +777,109 @@ fn ensure_overlays_for_metas(app: &AppHandle, metas: &[MonitorMeta]) -> Result<(
     if let Ok(mut current) = app.state::<AppState>().overlay_layout.lock() {
         *current = slots;
     }
+    // 新窗口是刚加载的空白页，屏上没有旧帧可言；不清掉会把下一轮拖进多余的沉降等待。
+    let state = app.state::<AppState>();
+    state
+        .overlays_revealed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    state
+        .overlays_stale
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     Ok(())
+}
+
+/// 遮罩窗口是否都已经贴在当前枚举出的显示器上，且缓存布局与之一致。
+///
+/// 光比对枚举布局不够：副屏从桌面拓扑里消失时（RDP 单屏接入、显示器断电、
+/// 切换「仅电脑屏幕」），Windows 会把这个屏的遮罩窗口收回主屏；拓扑恢复后枚举
+/// 结果与缓存布局一模一样，只看这两项会误判「无需处理」而直接返回，副屏遮罩就
+/// 一直叠在主屏上 —— 表现为「只有主屏有遮罩，重启软件才恢复」。
+///
+/// 必须重建而不是原地 set_position/set_size：跨屏搬迁后 WebView2 的缩放上下文
+/// 仍是旧屏的，窗口几何改对了但冻结帧会画成错误比例。重建让 webview 直接在新的
+/// 显示器上创建，与启动时的路径一致。
+fn overlays_in_sync(app: &AppHandle, metas: &[MonitorMeta]) -> bool {
+    let mut want: Vec<String> = metas
+        .iter()
+        .map(|meta| format!("{CAPTURE_PREFIX}{}", meta.index))
+        .collect();
+    want.sort();
+    let mut have = overlay_labels(app);
+    have.sort();
+    let layout_matches = app
+        .state::<AppState>()
+        .overlay_layout
+        .lock()
+        .map(|current| *current == layout_slots(metas))
+        .unwrap_or(false);
+    have == want && layout_matches && overlays_geometry_matches(app, metas)
+}
+
+fn any_overlay_visible(app: &AppHandle) -> bool {
+    overlay_labels(app).iter().any(|label| {
+        app.get_webview_window(label)
+            .and_then(|window| window.is_visible().ok())
+            .unwrap_or(false)
+    })
+}
+
+/// 空闲巡检：把「拓扑/几何失配 → 销毁重建」从热键路径挪到后台。
+///
+/// 显示器休眠-唤醒、扩展屏掉线再恢复时，Windows 会把遮罩窗口收回主屏；拓扑恢复后
+/// 到下一次截图之间如果没人处理，重建就落在按热键那一瞬间 —— 销毁 + 建窗 + 页面
+/// 首次加载要几百毫秒，表现为「长时间不用后第一次截图明显慢，接着再截就正常」。
+/// 这里每隔 2 秒静默核对一次，连续两轮失配且距上次重建超过 20 秒才动手，
+/// 避免显示器枚举抖动时反复销毁窗口。
+pub(crate) fn spawn_overlay_watchdog(app: AppHandle) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            sync_overlays_when_idle(&app);
+        }
+    });
+}
+
+fn sync_overlays_when_idle(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    // 抓屏进行中绝不碰窗口；遮罩正显示时更不动手，重建会让用户看着屏上闪一下。
+    let Ok(_capture) = state.capture_lock.try_lock() else {
+        return;
+    };
+    if any_overlay_visible(app) {
+        return;
+    }
+    let Ok(metas) = monitor_layout() else {
+        return;
+    };
+    if overlays_in_sync(app, &metas) {
+        if let Ok(mut sync) = state.overlay_sync.lock() {
+            sync.strikes = 0;
+        }
+        return;
+    }
+    let rebuild_due = match state.overlay_sync.lock() {
+        Ok(mut sync) => {
+            sync.strikes += 1;
+            let cooled = sync
+                .last_rebuild
+                .map(|last| last.elapsed() >= std::time::Duration::from_secs(20))
+                .unwrap_or(true);
+            if sync.strikes >= 2 && cooled {
+                sync.strikes = 0;
+                sync.last_rebuild = Some(std::time::Instant::now());
+                true
+            } else {
+                false
+            }
+        }
+        Err(_) => false,
+    };
+    if !rebuild_due {
+        return;
+    }
+    if let Err(err) = ensure_overlays_locked(app) {
+        eprintln!("空闲巡检重建遮罩失败：{err}");
+    }
 }
 
 /// 抓屏并通知各遮罩拉取原始 RGBA 冻结帧（后台线程执行）。

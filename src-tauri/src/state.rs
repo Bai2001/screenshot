@@ -76,6 +76,13 @@ impl OverlayBarrier {
     }
 }
 
+/// 空闲巡检状态：连续失配轮次 + 上次重建时刻，避免显示器枚举抖动时反复销毁遮罩。
+#[derive(Default)]
+pub struct OverlaySync {
+    pub strikes: u32,
+    pub last_rebuild: Option<std::time::Instant>,
+}
+
 /// 一张贴图窗口持有的图片。
 pub struct PinImage {
     pub annotated_png: Vec<u8>,
@@ -89,6 +96,8 @@ pub struct AppState {
     /// 本轮顶层窗口快照（序号 + 目标），控件链查询据此确认会话与窗口身份。
     pub capture_windows: Mutex<Option<(u64, Vec<crate::capture::WindowTarget>)>>,
     pub overlay_layout: Mutex<Vec<OverlaySlot>>,
+    /// 空闲巡检发现的遮罩失配轮次与上次重建时刻（连续两轮失配才动手，且节流）。
+    pub overlay_sync: Mutex<OverlaySync>,
     pub overlay_barrier: Mutex<OverlayBarrier>,
     /// 收起后「各屏内容已刷成透明」的屏障：收齐全部遮罩的确认才认为屏上无旧帧。
     pub overlay_blank_barrier: Mutex<OverlayBarrier>,
@@ -113,6 +122,7 @@ impl AppState {
             captures: Mutex::new(HashMap::new()),
             capture_windows: Mutex::new(None),
             overlay_layout: Mutex::new(Vec::new()),
+            overlay_sync: Mutex::new(OverlaySync::default()),
             overlay_barrier: Mutex::new(OverlayBarrier::default()),
             overlay_blank_barrier: Mutex::new(OverlayBarrier::default()),
             overlays_revealed: AtomicBool::new(false),
