@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { load } from "@tauri-apps/plugin-store";
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from "vue";
 
 import AppIcon, { type IconName } from "../components/AppIcon.vue";
+import UpdateSettingsCard from "../components/UpdateSettingsCard.vue";
 import {
   DEFAULT_HOTKEYS,
   HOTKEY_ITEMS,
@@ -22,6 +24,7 @@ import {
   type ThemeMode,
 } from "../lib/theme";
 import { toast, toastError } from "../lib/toast";
+import { formatVersion } from "../lib/updater";
 
 interface TranslateSettings {
   backend: "google" | "openai";
@@ -68,6 +71,9 @@ const recordingField = ref<HotkeyField | null>(null);
 const theme = ref<ThemeMode>(DEFAULT_THEME);
 const autostart = ref(false);
 const autostartBusy = ref(false);
+const appVersion = ref("");
+let disposed = false;
+let unlistenOpenTab: UnlistenFn | null = null;
 const themeMedia =
   typeof window !== "undefined" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
 const systemDark = ref(themeMedia?.matches ?? false);
@@ -188,6 +194,20 @@ onMounted(async () => {
   themeMedia?.addEventListener("change", onSystemThemeChange);
   window.addEventListener("keydown", onSettingsKeyDown);
   try {
+    const unlisten = await listen<string>("open-settings-tab", (event) => {
+      if (event.payload === "general" || event.payload === "hotkeys" || event.payload === "translate") {
+        switchTab(event.payload);
+      }
+    });
+    if (disposed) {
+      unlisten();
+    } else {
+      unlistenOpenTab = unlisten;
+    }
+  } catch {
+    // 忽略非 Tauri 预览环境事件订阅失败
+  }
+  try {
     store.value = await load("settings.json", { autoSave: false });
     await reload();
   } catch (error) {
@@ -198,6 +218,9 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
+  unlistenOpenTab?.();
+  unlistenOpenTab = null;
   themeMedia?.removeEventListener("change", onSystemThemeChange);
   window.removeEventListener("keydown", onSettingsKeyDown);
   stopRecording();
@@ -262,7 +285,10 @@ async function saveAll(): Promise<void> {
       </nav>
 
       <div class="sidebar-foot">
-        <div class="app-name">SnapPin</div>
+        <div class="app-title-row">
+          <div class="app-name">SnapPin</div>
+          <span v-if="appVersion" class="app-version">{{ formatVersion(appVersion) }}</span>
+        </div>
         <div class="app-desc">常驻系统托盘 · 关闭不退出</div>
       </div>
     </aside>
@@ -284,48 +310,52 @@ async function saveAll(): Promise<void> {
 
       <template v-else>
         <div class="pane-body">
-          <div v-if="activeTab === 'general'" class="group-card">
-            <div class="setting-row">
-              <div class="row-info">
-                <div class="row-title">主题配色</div>
-                <div class="row-desc">
-                  默认跟随系统外观（当前为{{ systemDark ? "深色" : "浅色" }}）
+          <template v-if="activeTab === 'general'">
+            <div class="group-card">
+              <div class="setting-row">
+                <div class="row-info">
+                  <div class="row-title">主题配色</div>
+                  <div class="row-desc">
+                    默认跟随系统外观（当前为{{ systemDark ? "深色" : "浅色" }}）
+                  </div>
+                </div>
+                <div class="segmented" role="radiogroup" aria-label="主题配色">
+                  <button
+                    v-for="item in THEME_OPTIONS"
+                    :key="item.value"
+                    type="button"
+                    class="seg-btn"
+                    :class="{ active: theme === item.value }"
+                    :aria-pressed="theme === item.value"
+                    @click="selectTheme(item.value)"
+                  >
+                    {{ item.label }}
+                  </button>
                 </div>
               </div>
-              <div class="segmented" role="radiogroup" aria-label="主题配色">
+
+              <div class="setting-row">
+                <div class="row-info">
+                  <div class="row-title">开机自启动</div>
+                  <div class="row-desc">随 Windows 登录自动启动并静默驻留系统托盘</div>
+                </div>
                 <button
-                  v-for="item in THEME_OPTIONS"
-                  :key="item.value"
                   type="button"
-                  class="seg-btn"
-                  :class="{ active: theme === item.value }"
-                  :aria-pressed="theme === item.value"
-                  @click="selectTheme(item.value)"
+                  role="switch"
+                  class="switch"
+                  :class="{ checked: autostart }"
+                  :aria-checked="autostart"
+                  aria-label="开机自启动"
+                  :disabled="autostartBusy"
+                  @click="setAutostartState(!autostart)"
                 >
-                  {{ item.label }}
+                  <span class="switch-thumb" />
                 </button>
               </div>
             </div>
 
-            <div class="setting-row">
-              <div class="row-info">
-                <div class="row-title">开机自启动</div>
-                <div class="row-desc">随 Windows 登录自动启动并静默驻留系统托盘</div>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                class="switch"
-                :class="{ checked: autostart }"
-                :aria-checked="autostart"
-                aria-label="开机自启动"
-                :disabled="autostartBusy"
-                @click="setAutostartState(!autostart)"
-              >
-                <span class="switch-thumb" />
-              </button>
-            </div>
-          </div>
+            <UpdateSettingsCard class="extra-gap" @version="appVersion = $event" />
+          </template>
 
           <template v-else-if="activeTab === 'hotkeys'">
             <div class="group-card">
@@ -521,10 +551,22 @@ async function saveAll(): Promise<void> {
   border-top: 1px solid var(--line-subtle);
 }
 
+.app-title-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
 .app-name {
   font-size: 12px;
   font-weight: 600;
   color: var(--fg);
+}
+
+.app-version {
+  font-size: 11px;
+  color: var(--muted);
 }
 
 .app-desc {

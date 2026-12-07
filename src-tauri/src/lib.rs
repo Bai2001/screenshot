@@ -5,10 +5,11 @@ mod pin;
 mod settings;
 mod state;
 mod translate;
+mod updater;
 
 use std::sync::atomic::Ordering;
 
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -132,18 +133,70 @@ fn register_hotkeys(app: &AppHandle, hotkeys: &Hotkeys) -> Result<(), String> {
     Ok(())
 }
 
-fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+fn build_tray_menu(
+    app: &AppHandle,
+    available_version: Option<&str>,
+) -> tauri::Result<Menu<tauri::Wry>> {
     let capture_item = MenuItem::with_id(app, "capture", "截图", true, None::<&str>)?;
     let pin_item = MenuItem::with_id(app, "pin", "贴图", true, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&capture_item, &pin_item, &settings_item, &quit_item])?;
+
+    if let Some(version) = available_version {
+        let label = format!("发现新版本 v{}", version.trim_start_matches('v'));
+        let update_item = MenuItem::with_id(app, "update", label, true, None::<&str>)?;
+        let separator = PredefinedMenuItem::separator(app)?;
+        Menu::with_items(
+            app,
+            &[
+                &update_item,
+                &separator,
+                &capture_item,
+                &pin_item,
+                &settings_item,
+                &quit_item,
+            ],
+        )
+    } else {
+        Menu::with_items(app, &[&capture_item, &pin_item, &settings_item, &quit_item])
+    }
+}
+
+pub(crate) fn refresh_tray_menu(app: &AppHandle, available_version: Option<&str>) {
+    let Some(tray) = app.tray_by_id("snappin") else {
+        return;
+    };
+    match build_tray_menu(app, available_version) {
+        Ok(menu) => {
+            if let Err(err) = tray.set_menu(Some(menu)) {
+                eprintln!("刷新托盘菜单失败：{err}");
+            }
+        }
+        Err(err) => eprintln!("构建托盘菜单失败：{err}"),
+    }
+    let tooltip = match available_version {
+        Some(version) => format!("SnapPin 截图贴图（有新版本 v{}）", version.trim_start_matches('v')),
+        None => "SnapPin 截图贴图".to_string(),
+    };
+    if let Err(err) = tray.set_tooltip(Some(&tooltip)) {
+        eprintln!("更新托盘提示失败：{err}");
+    }
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let menu = build_tray_menu(app, None)?;
 
     let mut builder = TrayIconBuilder::with_id("snappin")
         .tooltip("SnapPin 截图贴图")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
+            "update" => {
+                if let Err(err) = settings::open_settings_window(app) {
+                    eprintln!("打开设置失败：{err}");
+                }
+                let _ = app.emit("open-settings-tab", "general");
+            }
             "capture" => {
                 if let Err(err) = capture::start_capture(app) {
                     eprintln!("截图失败：{err}");
@@ -195,7 +248,11 @@ pub fn run() {
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::new(Hotkeys::default().capture))
+        .manage(updater::UpdaterState::new(
+            env!("CARGO_PKG_VERSION").to_string(),
+        ))
         .invoke_handler(tauri::generate_handler![
             capture::get_capture_raw,
             capture::get_capture_meta,
@@ -224,6 +281,10 @@ pub fn run() {
             set_autostart,
             copy_text,
             start_capture,
+            updater::get_update_state,
+            updater::set_auto_check_update,
+            updater::check_update,
+            updater::install_update,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -264,6 +325,9 @@ pub fn run() {
             // 避免第一次点「OCR」干等十几秒。
             let ocr_app = handle.clone();
             std::thread::spawn(move || ocr::prewarm(&ocr_app));
+
+            // 后台每日自动检查更新（间隔持久化在 settings.json 中）。
+            updater::spawn_daily_scheduler(handle.clone());
             Ok(())
         })
         .on_window_event(|window, event| {

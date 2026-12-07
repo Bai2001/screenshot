@@ -112,6 +112,28 @@ impl Default for TranslateConfig {
     }
 }
 
+fn default_auto_check() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateConfig {
+    #[serde(default = "default_auto_check")]
+    pub auto_check: bool,
+    #[serde(default)]
+    pub last_checked_at: Option<u64>,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: default_auto_check(),
+            last_checked_at: None,
+        }
+    }
+}
+
 /// 首次启动补默认值，与前端 plugin-store 共用同一份 settings.json。
 pub fn ensure_defaults(app: &AppHandle) -> Result<(), String> {
     let store = app
@@ -145,6 +167,24 @@ pub fn ensure_defaults(app: &AppHandle) -> Result<(), String> {
     if store.get("theme").is_none() {
         store.set("theme", serde_json::json!(DEFAULT_THEME));
         changed = true;
+    }
+    match store.get("update") {
+        None => {
+            store.set(
+                "update",
+                serde_json::to_value(UpdateConfig::default()).map_err(|e| e.to_string())?,
+            );
+            changed = true;
+        }
+        Some(existing) => {
+            let parsed =
+                serde_json::from_value::<UpdateConfig>(existing.clone()).unwrap_or_default();
+            let completed = serde_json::to_value(&parsed).map_err(|e| e.to_string())?;
+            if completed != existing {
+                store.set("update", completed);
+                changed = true;
+            }
+        }
     }
     if changed {
         store.save().map_err(|e| format!("保存设置失败：{e}"))?;
@@ -420,6 +460,41 @@ pub fn read_translate(app: &AppHandle) -> TranslateConfig {
         .unwrap_or_default()
 }
 
+pub fn read_update_config(app: &AppHandle) -> UpdateConfig {
+    let Ok(store) = app.store(STORE_PATH) else {
+        return UpdateConfig::default();
+    };
+    store
+        .get("update")
+        .and_then(|value| serde_json::from_value::<UpdateConfig>(value).ok())
+        .unwrap_or_default()
+}
+
+pub fn write_update_config(app: &AppHandle, config: &UpdateConfig) -> Result<(), String> {
+    let store = app
+        .store(STORE_PATH)
+        .map_err(|e| format!("打开设置存储失败：{e}"))?;
+    store.set(
+        "update",
+        serde_json::to_value(config).map_err(|e| e.to_string())?,
+    );
+    store.save().map_err(|e| format!("保存设置失败：{e}"))
+}
+
+pub fn write_auto_check(app: &AppHandle, enabled: bool) -> Result<UpdateConfig, String> {
+    let mut config = read_update_config(app);
+    config.auto_check = enabled;
+    write_update_config(app, &config)?;
+    Ok(config)
+}
+
+pub fn write_last_checked_at(app: &AppHandle, epoch_secs: u64) -> Result<UpdateConfig, String> {
+    let mut config = read_update_config(app);
+    config.last_checked_at = Some(epoch_secs);
+    write_update_config(app, &config)?;
+    Ok(config)
+}
+
 static BUILDING_SETTINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct BuildingSettingsGuard;
@@ -516,5 +591,22 @@ mod tests {
         assert_eq!(parsed.undo, "Ctrl+Z");
         assert_eq!(parsed.redo, "Ctrl+Y");
         assert_eq!(parsed.cancel, "Esc");
+    }
+
+    #[test]
+    fn update_config_defaults_and_preserves_explicit_values() {
+        let empty = serde_json::json!({});
+        let parsed: UpdateConfig = serde_json::from_value(empty).expect("empty update config");
+        assert!(parsed.auto_check);
+        assert_eq!(parsed.last_checked_at, None);
+
+        let custom = serde_json::json!({
+            "autoCheck": false,
+            "lastCheckedAt": 1_700_000_000u64
+        });
+        let parsed_custom: UpdateConfig =
+            serde_json::from_value(custom).expect("custom update config");
+        assert!(!parsed_custom.auto_check);
+        assert_eq!(parsed_custom.last_checked_at, Some(1_700_000_000));
     }
 }

@@ -3,6 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import type { HotkeySettings } from "./hotkeys";
 import type { ThemeMode } from "./theme";
+import type { CheckTrigger, UpdateSnapshot } from "./updater";
 
 export interface PhysRect {
   x: number;
@@ -177,6 +178,11 @@ export const api = {
   setTheme: (theme: ThemeMode) => invoke<ThemeMode>("set_theme", { theme }),
   getAutostart: () => invoke<boolean>("get_autostart"),
   setAutostart: (enabled: boolean) => invoke<boolean>("set_autostart", { enabled }),
+  getUpdateState: () => invoke<UpdateSnapshot>("get_update_state"),
+  setAutoCheckUpdate: (enabled: boolean) =>
+    invoke<UpdateSnapshot>("set_auto_check_update", { enabled }),
+  checkUpdate: (trigger: CheckTrigger) => invoke<UpdateSnapshot>("check_update", { trigger }),
+  installUpdate: () => invoke<void>("install_update"),
 };
 
 /** 生成 `截图-YYYYMMDD-HHmmss` 形式的默认文件名。 */

@@ -46,9 +46,21 @@ jobs:
       - name: 安装依赖
         run: pnpm install --frozen-lockfile
 
+      - name: 校验更新签名密钥
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            Write-Error "缺少 GitHub Actions Secret: TAURI_SIGNING_PRIVATE_KEY，无法生成自动更新签名产物。"
+            exit 1
+          }
+
       - uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           # 前端构建由 tauri.conf.json 的 beforeBuildCommand（vp build）负责。
           tagName: ${{ inputs.tag || github.ref_name }}
@@ -57,6 +69,6 @@ jobs:
             Windows 安装包（NSIS），下载 `SnapPin_*_x64-setup.exe` 后直接运行。
           releaseDraft: true
           prerelease: false
-          # 本项目没有配置 tauri-plugin-updater，不生成 latest.json。
-          uploadUpdaterJson: false
+          # 生成并上传 .sig 签名与 latest.json 供 tauri-plugin-updater 自动更新使用。
+          uploadUpdaterJson: true
           args: --target x86_64-pc-windows-msvc

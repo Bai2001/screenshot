@@ -18,6 +18,7 @@ Windows 桌面截图工具：区域截图、元素选取、贴图置顶、标注
 - **OCR**：PP-OCRv5 离线识别，识别结果显示为透明文字层，鼠标拖选即可像文本一样选中并 `Ctrl+C` 复制；也可一键复制全部文本。首次识别会自动下载模型（约 21 MB）到 `~/.oar`，之后完全离线。
 - **翻译**：OCR 后点「翻译」，默认走 Google 免费接口；也可在设置里切换到任意 OpenAI 兼容接口（baseUrl / apiKey / model）。
 - **常驻托盘**：关闭窗口不退出，托盘菜单含截图、贴图、设置、退出；重复启动只会聚焦已有实例。
+- **自动更新**：支持每天定时检查、打开设置面板静默检查（最小间隔 30 分钟）与手动检查；发现新版本后在托盘菜单与设置页提示，确认后自动下载校验并重启安装。
 
 ## 安装
 
@@ -45,6 +46,7 @@ Windows 桌面截图工具：区域截图、元素选取、贴图置顶、标注
 托盘 → 设置（label `settings`）可配置：
 
 - 截图 / 贴图热键；
+- 主题配色、开机自启动与自动检查更新开关（支持手动检查与一键更新）；
 - 翻译后端（Google 免费接口 / OpenAI 兼容接口：`baseUrl`、`apiKey`、`model`，`baseUrl` 示例 `https://dashscope.aliyuncs.com/compatible-mode/v1`）；
 - 目标语言（简体中文、英语、日语、韩语、法语、德语、俄语）。
 
@@ -76,6 +78,7 @@ src-tauri/src/         Rust 后端
   ocr.rs              PP-OCR 引擎懒加载与识别
   translate.rs        Google / OpenAI 兼容翻译
   settings.rs         配置读写、设置窗口
+  updater.rs          自动更新检查、下载进度与安装重启
   clipboard.rs        剪贴板图片与文本
 ```
 
@@ -99,6 +102,8 @@ git push origin v0.1.1
 ```
 
 版本号三处需一致：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`。也可以在 Actions 页面手动 `Run workflow` 并填入标签名。CI（`.github/workflows/ci.yml`）在每次 push 到 `main` 与所有 PR 上跑前端类型检查/单测/构建与 `cargo clippy`。
+
+发布前需在 GitHub 仓库 `Settings -> Secrets and variables -> Actions` 中配置签名私钥 `TAURI_SIGNING_PRIVATE_KEY`（若生成私钥时设置了密码，同时配置 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`）；`release.yml` 会自动为 NSIS 安装包签名并上传 `.sig` 与 `latest.json` 到 Release。
 
 ## 已知限制
 
