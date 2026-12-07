@@ -104,26 +104,58 @@ function drawMosaic(
   ctx.imageSmoothingEnabled = previous;
 }
 
+/** 生成单一闭合箭头多边形顶点（箭杆严格终止于三角底边，避免杆体穿出三角形）。 */
+export function arrowPolygon(from: Point, to: Point, width: number): Point[] | null {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const length = Math.hypot(dx, dy);
+  if (length < 0.001) return null;
+
+  const ux = dx / length;
+  const uy = dy / length;
+  const px = -uy;
+  const py = ux;
+
+  const safeWidth = Math.max(1, width);
+  const headAngle = Math.PI / 7;
+  const headSide = Math.max(12, safeWidth * 5);
+  const fullHeadLen = headSide * Math.cos(headAngle);
+  const fullHeadHalfW = headSide * Math.sin(headAngle);
+
+  if (length <= fullHeadLen) {
+    const headHalfW = length * Math.tan(headAngle);
+    return [
+      to,
+      { x: from.x + px * headHalfW, y: from.y + py * headHalfW },
+      { x: from.x - px * headHalfW, y: from.y - py * headHalfW },
+    ];
+  }
+
+  const base = { x: to.x - ux * fullHeadLen, y: to.y - uy * fullHeadLen };
+  const halfShaft = Math.min(safeWidth / 2, fullHeadHalfW * 0.5);
+  return [
+    to,
+    { x: base.x + px * fullHeadHalfW, y: base.y + py * fullHeadHalfW },
+    { x: base.x + px * halfShaft, y: base.y + py * halfShaft },
+    { x: from.x + px * halfShaft, y: from.y + py * halfShaft },
+    { x: from.x - px * halfShaft, y: from.y - py * halfShaft },
+    { x: base.x - px * halfShaft, y: base.y - py * halfShaft },
+    { x: base.x - px * fullHeadHalfW, y: base.y - py * fullHeadHalfW },
+  ];
+}
+
 function drawArrow(ctx: CanvasRenderingContext2D, stroke: Stroke): void {
   const from = stroke.points[0];
   const to = stroke.points[stroke.points.length - 1];
   if (!from || !to) return;
-  const angle = Math.atan2(to.y - from.y, to.x - from.x);
-  const head = Math.max(12, stroke.width * 5);
+  const polygon = arrowPolygon(from, to, stroke.width);
+  if (!polygon || polygon.length === 0) return;
   ctx.beginPath();
-  ctx.moveTo(from.x, from.y);
-  ctx.lineTo(to.x, to.y);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(to.x, to.y);
-  ctx.lineTo(
-    to.x - head * Math.cos(angle - Math.PI / 7),
-    to.y - head * Math.sin(angle - Math.PI / 7),
-  );
-  ctx.lineTo(
-    to.x - head * Math.cos(angle + Math.PI / 7),
-    to.y - head * Math.sin(angle + Math.PI / 7),
-  );
+  ctx.moveTo(polygon[0]!.x, polygon[0]!.y);
+  for (let i = 1; i < polygon.length; i += 1) {
+    const pt = polygon[i]!;
+    ctx.lineTo(pt.x, pt.y);
+  }
   ctx.closePath();
   ctx.fill();
 }
