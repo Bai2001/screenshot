@@ -94,7 +94,7 @@ cd src-tauri && cargo test   # Rust 单测（矩形裁剪、翻译解析）
 
 ## 发布
 
-推一个版本标签即可：GitHub Actions 会在 Windows runner 上打包 NSIS 安装包并生成**草稿** Release，核对产物后手动点 Publish。
+推一个版本标签即可：GitHub Actions 会在 Windows runner 上打包 NSIS 安装包并直接发布正式 Release。
 
 ```bash
 git tag -a v0.1.1 -m "SnapPin 0.1.1"
