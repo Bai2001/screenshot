@@ -29,13 +29,19 @@ import {
 } from "../lib/color";
 import {
   clampRectBounds,
+  cursorForSelectionHit,
   findWindowAtPoint,
+  hitTestSelection,
   intersectRect,
+  moveRect,
   normalizeRect,
   placeToolbarNearSelection,
   pointInRect,
   pointInRectHalfOpen,
+  resizeRect,
   type PhysRect,
+  type ResizeHandle,
+  type SelectionHit,
 } from "../lib/geometry";
 import { ComponentPicker, type PickPoint } from "../lib/componentPick";
 import {
@@ -86,9 +92,15 @@ const selectionOwner = ref(monitor);
 const selectionDragging = ref(false);
 const strokes = ref<Stroke[]>([]);
 const redoStack = ref<Stroke[]>([]);
-const tool = ref<Tool>("rect");
+const tool = shallowRef<Tool | null>(null);
+const hoverHit = shallowRef<SelectionHit | null>(null);
+const hoverInsideSelection = shallowRef(false);
 const color = ref(COLOR_PRESETS[0] ?? "#FF3B30");
 const width = ref(WIDTH_PRESETS[1] ?? 4);
+
+function pickTool(next: Tool): void {
+  tool.value = tool.value === next ? null : next;
+}
 
 let syncRaf = 0;
 let pendingSync: CaptureSelectionSync | null = null;
@@ -113,13 +125,19 @@ const picker = ref<{
   color: RgbColor;
 } | null>(null);
 
-const drag = shallowRef<{
-  start: { x: number; y: number };
-  stroke: Stroke | null;
-  mode: "select" | "draw";
-  candidate?: PhysRect | null;
-  moved?: boolean;
-} | null>(null);
+type DragState =
+  | { mode: "select"; start: { x: number; y: number }; candidate: PhysRect | null; moved: boolean }
+  | { mode: "draw"; start: { x: number; y: number }; stroke: Stroke }
+  | { mode: "move"; start: { x: number; y: number }; startRect: PhysRect; moved: boolean }
+  | {
+      mode: "resize";
+      handle: ResizeHandle;
+      start: { x: number; y: number };
+      startRect: PhysRect;
+      moved: boolean;
+    };
+
+const drag = shallowRef<DragState | null>(null);
 const textInput = ref<{ x: number; y: number; value: string } | null>(null);
 
 const ocrLines = ref<OcrLine[]>([]);
@@ -324,6 +342,8 @@ const showToolbar = computed(() =>
     selection.value.h > 0 &&
     !selectionDragging.value &&
     drag.value?.mode !== "select" &&
+    drag.value?.mode !== "resize" &&
+    drag.value?.mode !== "move" &&
     toolbarMonitor.value === monitor,
   ),
 );
@@ -334,7 +354,7 @@ const showColorLoupe = computed(() =>
     revealed.value &&
     !busy.value &&
     !textInput.value &&
-    (!selection.value || drag.value?.mode === "select"),
+    (!selection.value || drag.value?.mode === "select" || drag.value?.mode === "resize"),
   ),
 );
 
@@ -346,6 +366,25 @@ const loupeViewSize = computed(() => ({
 const imageStyle = computed(() => ({
   width: `${phys.value.width / dprOf()}px`,
   height: `${phys.value.height / dprOf()}px`,
+}));
+
+const canvasCursor = computed(() => {
+  const current = drag.value;
+  if (current) {
+    if (current.mode === "resize") return cursorForSelectionHit(current.handle);
+    if (current.mode === "move") return "move";
+    return "crosshair";
+  }
+  if (selection.value) {
+    if (hoverHit.value) return cursorForSelectionHit(hoverHit.value);
+    if (hoverInsideSelection.value && tool.value === "text") return "text";
+  }
+  return "crosshair";
+});
+
+const canvasStyle = computed(() => ({
+  ...imageStyle.value,
+  cursor: canvasCursor.value,
 }));
 
 const toolbarPlacement = computed(() => {
@@ -404,6 +443,81 @@ const textInputStyle = computed(() => {
   };
 });
 
+function drawSelectionHandles(
+  ctx: CanvasRenderingContext2D,
+  sel: PhysRect,
+  ox: number,
+  oy: number,
+  canvasW: number,
+  canvasH: number,
+  bounds: PhysRect,
+  d: number,
+  activeHandle: ResizeHandle | null,
+): void {
+  const lx = sel.x - ox;
+  const ly = sel.y - oy;
+  const rx = lx + sel.w;
+  const by = ly + sel.h;
+  const mx = lx + sel.w / 2;
+  const my = ly + sel.h / 2;
+
+  const handles: { key: ResizeHandle; hx: number; hy: number }[] = [
+    { key: "nw", hx: lx, hy: ly },
+    { key: "ne", hx: rx, hy: ly },
+    { key: "se", hx: rx, hy: by },
+    { key: "sw", hx: lx, hy: by },
+  ];
+  const minMidSpan = Math.round(28 * d);
+  if (sel.w >= minMidSpan) {
+    handles.push({ key: "n", hx: mx, hy: ly }, { key: "s", hx: mx, hy: by });
+  }
+  if (sel.h >= minMidSpan) {
+    handles.push({ key: "w", hx: lx, hy: my }, { key: "e", hx: rx, hy: my });
+  }
+
+  const baseSize = Math.max(6, Math.round(7 * d));
+  const activeSize = Math.max(8, Math.round(9 * d));
+  const radius = Math.max(1, Math.round(1.5 * d));
+  const strokeWidth = Math.max(1.5, Math.round(1.5 * d));
+
+  // 仅当边贴紧虚拟桌面外边界时把控制点略向内移半格；跨屏接缝处不内移。
+  const flushLeft = Math.abs(sel.x - bounds.x) < 1;
+  const flushRight = Math.abs(sel.x + sel.w - (bounds.x + bounds.w)) < 1;
+  const flushTop = Math.abs(sel.y - bounds.y) < 1;
+  const flushBottom = Math.abs(sel.y + sel.h - (bounds.y + bounds.h)) < 1;
+
+  ctx.save();
+  ctx.lineWidth = strokeWidth;
+  for (const { key, hx, hy } of handles) {
+    const isActive = key === activeHandle;
+    const size = isActive ? activeSize : baseSize;
+    const half = size / 2;
+
+    let cx = hx;
+    if (key.includes("w") && flushLeft) cx = hx + half;
+    else if (key.includes("e") && flushRight) cx = hx - half;
+
+    let cy = hy;
+    if (key.includes("n") && flushTop) cy = hy + half;
+    else if (key.includes("s") && flushBottom) cy = hy - half;
+
+    if (cx < -half || cx > canvasW + half || cy < -half || cy > canvasH + half) continue;
+
+    ctx.beginPath();
+    ctx.roundRect(cx - half, cy - half, size, size, radius);
+    if (isActive) {
+      ctx.fillStyle = "#2F80ED";
+      ctx.strokeStyle = "#FFFFFF";
+    } else {
+      ctx.fillStyle = "#FFFFFF";
+      ctx.strokeStyle = "#2F80ED";
+    }
+    ctx.fill();
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 function redraw(): void {
   const canvas = canvasEl.value;
   const ctx = canvas?.getContext("2d");
@@ -455,6 +569,16 @@ function redraw(): void {
   ctx.lineWidth = sel ? Math.max(1, Math.round(dprOf())) : Math.max(2, Math.round(2 * dprOf()));
   ctx.strokeRect(lx + 0.5, ly + 0.5, Math.max(0, activeRect.w - 1), Math.max(0, activeRect.h - 1));
   ctx.restore();
+
+  if (sel && drag.value?.mode !== "select") {
+    const activeHandle =
+      drag.value?.mode === "resize"
+        ? drag.value.handle
+        : hoverHit.value && hoverHit.value !== "move"
+          ? hoverHit.value
+          : null;
+    drawSelectionHandles(ctx, sel, ox, oy, w, h, desktopBounds.value, dprOf(), activeHandle);
+  }
 
   const topLeftMon = monitorForPoint(activeRect.x, activeRect.y);
   const showSizeLabel = !sel
@@ -576,6 +700,36 @@ function releasePointer(pointerId: number): void {
   }
 }
 
+function hitTestOptions() {
+  const d = dprOf();
+  return {
+    handleRadius: Math.max(7, Math.round(7 * d)),
+    edgeRadius: Math.max(4, Math.round((tool.value === null ? 5 : 4) * d)),
+    allowMove: tool.value === null,
+  };
+}
+
+function applySelectionHover(point: { x: number; y: number }): boolean {
+  const sel = selection.value;
+  if (!sel || busy.value) {
+    const changed = hoverHit.value !== null;
+    hoverHit.value = null;
+    hoverInsideSelection.value = false;
+    return changed;
+  }
+  const nextHit = hitTestSelection(sel, point.x, point.y, hitTestOptions());
+  hoverInsideSelection.value = pointInRect(sel, point.x, point.y);
+  const changed = hoverHit.value !== nextHit;
+  hoverHit.value = nextHit;
+  return changed;
+}
+
+function updateSelectionHover(point: { x: number; y: number }): void {
+  if (applySelectionHover(point)) {
+    redraw();
+  }
+}
+
 function onPointerDown(event: PointerEvent): void {
   if (event.button !== 0 || busy.value) return;
   const point = toPhysical(event);
@@ -591,24 +745,57 @@ function onPointerDown(event: PointerEvent): void {
   }
 
   const sel = selection.value;
-  if (sel && pointInRect(sel, point.x, point.y)) {
-    selectionOwner.value = monitor;
-    if (tool.value === "text") {
-      // 阻止 pointerdown 后续兼容性 mousedown 默认失焦行为，防止输入框刚挂载就 blur 销毁。
-      event.preventDefault();
-      textInput.value = { x: point.x, y: point.y, value: "" };
-      nextTick(() => textInputEl.value?.focus());
+  if (sel) {
+    const hit = hitTestSelection(sel, point.x, point.y, hitTestOptions());
+    if (hit && hit !== "move") {
+      selectionOwner.value = monitor;
+      hoverHit.value = hit;
+      drag.value = {
+        mode: "resize",
+        handle: hit,
+        start: point,
+        startRect: { ...sel },
+        moved: false,
+      };
+      capturePointer(event.pointerId);
+      redraw();
       return;
     }
-    const stroke = createStroke(tool.value, color.value, width.value, point);
-    drag.value = { start: point, stroke, mode: "draw" };
-    strokes.value = [...strokes.value, stroke];
-    redoStack.value = [];
-    capturePointer(event.pointerId);
-    flushSyncSelection(sel, true, strokes.value);
-    return;
+    if (hit === "move") {
+      selectionOwner.value = monitor;
+      hoverHit.value = "move";
+      drag.value = {
+        mode: "move",
+        start: point,
+        startRect: { ...sel },
+        moved: false,
+      };
+      capturePointer(event.pointerId);
+      return;
+    }
+    const activeTool = tool.value;
+    if (activeTool !== null && pointInRect(sel, point.x, point.y)) {
+      selectionOwner.value = monitor;
+      if (activeTool === "text") {
+        // 阻止 pointerdown 后续兼容性 mousedown 默认失焦行为，防止输入框刚挂载就 blur 销毁。
+        event.preventDefault();
+        textInput.value = { x: point.x, y: point.y, value: "" };
+        nextTick(() => textInputEl.value?.focus());
+        return;
+      }
+      const stroke = createStroke(activeTool, color.value, width.value, point);
+      drag.value = { start: point, stroke, mode: "draw" };
+      strokes.value = [...strokes.value, stroke];
+      redoStack.value = [];
+      capturePointer(event.pointerId);
+      flushSyncSelection(sel, true, strokes.value);
+      return;
+    }
   }
 
+  tool.value = null;
+  hoverHit.value = null;
+  hoverInsideSelection.value = false;
   strokes.value = [];
   redoStack.value = [];
   resetOcr();
@@ -625,7 +812,7 @@ function onPointerDown(event: PointerEvent): void {
   selectionDragging.value = false;
   selection.value = null;
   hoverRect.value = candidate;
-  drag.value = { start: point, stroke: null, mode: "select", candidate, moved: false };
+  drag.value = { start: point, mode: "select", candidate, moved: false };
   capturePointer(event.pointerId);
   redraw();
   if (hadSelection) {
@@ -687,6 +874,8 @@ function onPointerMove(event: PointerEvent): void {
       // 兜底框与控件框都按当前指针重落：查询在飞时也不留不含指针的旧框。
       applyHoverRect(local);
       scheduleComponentPick(local);
+    } else if (selection.value && !busy.value) {
+      updateSelectionHover(point);
     }
     return;
   }
@@ -709,7 +898,32 @@ function onPointerMove(event: PointerEvent): void {
     selection.value = normalizeRect(current.start.x, current.start.y, point.x, point.y);
     redraw();
     scheduleSyncSelection(selection.value, true);
-  } else if (current.stroke) {
+  } else if (current.mode === "resize") {
+    const dx = point.x - current.start.x;
+    const dy = point.y - current.start.y;
+    if (!current.moved) {
+      if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+      current.moved = true;
+      selectionDragging.value = true;
+      resetOcr();
+    }
+    updatePicker(event);
+    selection.value = resizeRect(current.startRect, current.handle, dx, dy, desktopBounds.value);
+    redraw();
+    scheduleSyncSelection(selection.value, true);
+  } else if (current.mode === "move") {
+    const dx = point.x - current.start.x;
+    const dy = point.y - current.start.y;
+    if (!current.moved) {
+      if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+      current.moved = true;
+      selectionDragging.value = true;
+      resetOcr();
+    }
+    selection.value = moveRect(current.startRect, dx, dy, desktopBounds.value);
+    redraw();
+    scheduleSyncSelection(selection.value, true);
+  } else if (current.mode === "draw") {
     if (current.stroke.tool === "pen") current.stroke.points.push(point);
     else current.stroke.points[1] = point;
     redraw();
@@ -722,6 +936,11 @@ function onPointerLeave(): void {
     picker.value = null;
     cancelComponentPick();
     pointerPoint = null;
+    hoverInsideSelection.value = false;
+    if (hoverHit.value !== null) {
+      hoverHit.value = null;
+      if (selection.value) redraw();
+    }
     if (!selection.value && hoverRect.value !== null) {
       hoverRect.value = null;
       redraw();
@@ -772,17 +991,35 @@ function onPointerUp(event?: PointerEvent): void {
     }
     if (selection.value) {
       picker.value = null;
+      if (event) applySelectionHover(toPhysical(event));
     }
     hoverRect.value = null;
     selectionDragging.value = false;
-  } else if (current.stroke && current.stroke.tool !== "pen") {
-    const first = current.stroke.points[0];
-    const last = current.stroke.points[current.stroke.points.length - 1];
-    if (first && last && Math.abs(first.x - last.x) < 2 && Math.abs(first.y - last.y) < 2) {
-      strokes.value = strokes.value.slice(0, -1);
-    }
+  } else if (current.mode === "resize") {
+    picker.value = null;
     selectionDragging.value = false;
-  } else {
+    if (event && selection.value) {
+      applySelectionHover(toPhysical(event));
+    } else {
+      hoverHit.value = null;
+      hoverInsideSelection.value = false;
+    }
+  } else if (current.mode === "move") {
+    selectionDragging.value = false;
+    if (event && selection.value) {
+      applySelectionHover(toPhysical(event));
+    } else {
+      hoverHit.value = null;
+      hoverInsideSelection.value = false;
+    }
+  } else if (current.mode === "draw") {
+    if (current.stroke.tool !== "pen") {
+      const first = current.stroke.points[0];
+      const last = current.stroke.points[current.stroke.points.length - 1];
+      if (first && last && Math.abs(first.x - last.x) < 2 && Math.abs(first.y - last.y) < 2) {
+        strokes.value = strokes.value.slice(0, -1);
+      }
+    }
     selectionDragging.value = false;
   }
   redraw();
@@ -1062,6 +1299,32 @@ function onKeyDown(event: KeyboardEvent): void {
       return;
     }
   }
+  if (
+    selection.value &&
+    !drag.value &&
+    !busy.value &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    (event.key === "ArrowUp" ||
+      event.key === "ArrowDown" ||
+      event.key === "ArrowLeft" ||
+      event.key === "ArrowRight")
+  ) {
+    event.preventDefault();
+    const step = event.shiftKey ? 10 : 1;
+    const dx = event.key === "ArrowLeft" ? -step : event.key === "ArrowRight" ? step : 0;
+    const dy = event.key === "ArrowUp" ? -step : event.key === "ArrowDown" ? step : 0;
+    const next = moveRect(selection.value, dx, dy, desktopBounds.value);
+    if (!sameRect(next, selection.value)) {
+      selectionOwner.value = monitor;
+      selection.value = next;
+      resetOcr();
+      redraw();
+      flushSyncSelection(next, false, strokes.value);
+    }
+    return;
+  }
   // 常用默认兼容键：未绑定给其它动作时保留 Enter 复制与 Ctrl+Shift+Z 重做。
   if (
     event.key === "Enter" &&
@@ -1128,6 +1391,9 @@ async function beginSession(start: CaptureStart): Promise<void> {
   hoverRect.value = null;
   selectionOwner.value = monitor;
   selectionDragging.value = false;
+  tool.value = null;
+  hoverHit.value = null;
+  hoverInsideSelection.value = false;
   strokes.value = [];
   redoStack.value = [];
   drag.value = null;
@@ -1188,6 +1454,9 @@ function releaseMemory(clearSeq: number): void {
   windows.value = [];
   selectionOwner.value = monitor;
   selectionDragging.value = false;
+  tool.value = null;
+  hoverHit.value = null;
+  hoverInsideSelection.value = false;
   strokes.value = [];
   redoStack.value = [];
   drag.value = null;
@@ -1244,6 +1513,8 @@ onMounted(async () => {
       selectionOwner.value = payload.owner;
       selectionDragging.value = payload.dragging;
       selection.value = payload.rect;
+      hoverHit.value = null;
+      hoverInsideSelection.value = false;
       if (payload.rect || payload.dragging) {
         hoverRect.value = null;
         picker.value = null;
@@ -1300,7 +1571,7 @@ onBeforeUnmount(() => {
     <canvas
       ref="canvasEl"
       class="layer"
-      :style="imageStyle"
+      :style="canvasStyle"
       @pointerdown="onPointerDown"
       @pointermove="onPointerMove"
       @pointerleave="onPointerLeave"
@@ -1346,7 +1617,7 @@ onBeforeUnmount(() => {
         :translating="translating"
         :busy="busy"
         :hotkeys="hotkeys"
-        @pick-tool="tool = $event"
+        @pick-tool="pickTool"
         @pick-color="color = $event"
         @pick-width="width = $event"
         @toggle-ocr-visible="ocrVisible = !ocrVisible"
@@ -1361,7 +1632,7 @@ onBeforeUnmount(() => {
         @cancel="cancel"
       />
       <div class="hint">
-        单击选中控件/窗口或拖拽框选 · 滚轮切换层级 · {{ hotkeys.copy }} / Enter 复制 ·
+        拖动边框/选区调整 · 方向键微调 · {{ hotkeys.copy }} / Enter 复制 ·
         {{ hotkeys.save }} 保存 · {{ hotkeys.pin }} 贴图 · {{ hotkeys.ocrCopy }} OCR复制 ·
         {{ hotkeys.undo }} 撤销 · {{ hotkeys.cancel }} 取消
       </div>

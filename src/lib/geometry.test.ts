@@ -5,13 +5,17 @@ import {
   clampRectBounds,
   clampZoom,
   cssToPhysical,
+  cursorForSelectionHit,
   findWindowAtPoint,
+  hitTestSelection,
   intersectRect,
+  moveRect,
   normalizeRect,
   physicalToCss,
   placePanelNearAnchor,
   placeToolbarNearSelection,
   pointInRect,
+  resizeRect,
 } from "./geometry";
 
 describe("normalizeRect", () => {
@@ -248,5 +252,176 @@ describe("pointInRect", () => {
   it("外部不算命中", () => {
     expect(pointInRect(rect, 5, 30)).toBe(false);
     expect(pointInRect(rect, 60, 61)).toBe(false);
+  });
+});
+
+describe("hitTestSelection", () => {
+  const rect = { x: 100, y: 100, w: 200, h: 120 };
+
+  it("命中四角手柄与四条边", () => {
+    expect(hitTestSelection(rect, 100, 100)).toBe("nw");
+    expect(hitTestSelection(rect, 300, 100)).toBe("ne");
+    expect(hitTestSelection(rect, 300, 220)).toBe("se");
+    expect(hitTestSelection(rect, 100, 220)).toBe("sw");
+
+    expect(hitTestSelection(rect, 200, 100)).toBe("n");
+    expect(hitTestSelection(rect, 200, 220)).toBe("s");
+    expect(hitTestSelection(rect, 100, 160)).toBe("w");
+    expect(hitTestSelection(rect, 300, 160)).toBe("e");
+  });
+
+  it("角落附近优先于边命中", () => {
+    expect(hitTestSelection(rect, 106, 102)).toBe("nw");
+    expect(hitTestSelection(rect, 296, 217)).toBe("se");
+  });
+
+  it("小矩形上按最近角命中，不被 nw 抢走", () => {
+    const tiny = { x: 50, y: 50, w: 10, h: 10 };
+    expect(hitTestSelection(tiny, 59, 59)).toBe("se");
+    expect(hitTestSelection(tiny, 59, 51)).toBe("ne");
+    expect(hitTestSelection(tiny, 51, 59)).toBe("sw");
+    expect(hitTestSelection(tiny, 51, 51)).toBe("nw");
+  });
+
+  it("allowMove 控制内部是否命中 move，但不影响手柄和边", () => {
+    expect(hitTestSelection(rect, 200, 160, { allowMove: true })).toBe("move");
+    expect(hitTestSelection(rect, 200, 160, { allowMove: false })).toBeNull();
+    expect(hitTestSelection(rect, 100, 100, { allowMove: false })).toBe("nw");
+    expect(hitTestSelection(rect, 200, 100, { allowMove: false })).toBe("n");
+  });
+
+  it("选区外部或退化空矩形返回 null", () => {
+    expect(hitTestSelection(rect, 50, 50)).toBeNull();
+    expect(hitTestSelection({ x: 10, y: 10, w: 0, h: 50 }, 10, 20)).toBeNull();
+    expect(hitTestSelection({ x: 10, y: 10, w: 50, h: 0 }, 20, 10)).toBeNull();
+  });
+});
+
+describe("resizeRect", () => {
+  const start = { x: 100, y: 100, w: 200, h: 150 };
+  const bounds = { x: 0, y: 0, w: 1920, h: 1080 };
+
+  it("拖动各个手柄仅调整对应边", () => {
+    expect(resizeRect(start, "nw", -20, -10, bounds)).toEqual({
+      x: 80,
+      y: 90,
+      w: 220,
+      h: 160,
+    });
+    expect(resizeRect(start, "n", 30, -15, bounds)).toEqual({
+      x: 100,
+      y: 85,
+      w: 200,
+      h: 165,
+    });
+    expect(resizeRect(start, "ne", 25, -10, bounds)).toEqual({
+      x: 100,
+      y: 90,
+      w: 225,
+      h: 160,
+    });
+    expect(resizeRect(start, "e", 40, 25, bounds)).toEqual({
+      x: 100,
+      y: 100,
+      w: 240,
+      h: 150,
+    });
+    expect(resizeRect(start, "se", 30, 20, bounds)).toEqual({
+      x: 100,
+      y: 100,
+      w: 230,
+      h: 170,
+    });
+    expect(resizeRect(start, "s", 15, 35, bounds)).toEqual({
+      x: 100,
+      y: 100,
+      w: 200,
+      h: 185,
+    });
+    expect(resizeRect(start, "sw", -10, 20, bounds)).toEqual({
+      x: 90,
+      y: 100,
+      w: 210,
+      h: 170,
+    });
+    expect(resizeRect(start, "w", -30, 50, bounds)).toEqual({
+      x: 70,
+      y: 100,
+      w: 230,
+      h: 150,
+    });
+  });
+
+  it("支持负坐标多屏边界裁剪且不移动静止对边", () => {
+    const multiBounds = { x: -1920, y: 0, w: 3840, h: 1080 };
+    const multiStart = { x: -1800, y: 50, w: 300, h: 200 };
+    expect(resizeRect(multiStart, "nw", -500, -100, multiBounds)).toEqual({
+      x: -1920,
+      y: 0,
+      w: 420,
+      h: 250,
+    });
+    expect(resizeRect({ x: 1700, y: 900, w: 150, h: 100 }, "se", 300, 300, multiBounds)).toEqual({
+      x: 1700,
+      y: 900,
+      w: 220,
+      h: 180,
+    });
+  });
+
+  it("拖过对边时自然翻转并保持正宽高", () => {
+    // 右边向左拖过左边 (x=100)
+    expect(resizeRect(start, "e", -260, 0, bounds)).toEqual({
+      x: 40,
+      y: 100,
+      w: 60,
+      h: 150,
+    });
+    // 左上角向右下拖过右下角 (300, 250)
+    expect(resizeRect(start, "nw", 250, 200, bounds)).toEqual({
+      x: 300,
+      y: 250,
+      w: 50,
+      h: 50,
+    });
+  });
+
+  it("恰好拖到对边或贴紧屏幕边缘时仍保持最小尺寸", () => {
+    const atZero = resizeRect(start, "e", -200, 0, bounds, 3);
+    expect(atZero.w).toBeGreaterThanOrEqual(3);
+    expect(atZero.x).toBe(100);
+
+    const edge = { x: 0, y: 0, w: 20, h: 20 };
+    const clampedMin = resizeRect(edge, "w", 20, 0, bounds, 3);
+    expect(clampedMin).toEqual({ x: 17, y: 0, w: 3, h: 20 });
+  });
+});
+
+describe("moveRect", () => {
+  const start = { x: 100, y: 80, w: 200, h: 120 };
+  const bounds = { x: -1920, y: 0, w: 3840, h: 1080 };
+
+  it("正常平移保持宽高不变", () => {
+    expect(moveRect(start, 45, -30, bounds)).toEqual({ x: 145, y: 50, w: 200, h: 120 });
+  });
+
+  it("撞到边界时停在边缘而不压缩宽高", () => {
+    expect(moveRect(start, -5000, -500, bounds)).toEqual({ x: -1920, y: 0, w: 200, h: 120 });
+    expect(moveRect(start, 5000, 5000, bounds)).toEqual({ x: 1720, y: 960, w: 200, h: 120 });
+  });
+});
+
+describe("cursorForSelectionHit", () => {
+  it("把命中部位映射到对应 CSS 光标", () => {
+    expect(cursorForSelectionHit("nw")).toBe("nwse-resize");
+    expect(cursorForSelectionHit("se")).toBe("nwse-resize");
+    expect(cursorForSelectionHit("ne")).toBe("nesw-resize");
+    expect(cursorForSelectionHit("sw")).toBe("nesw-resize");
+    expect(cursorForSelectionHit("n")).toBe("ns-resize");
+    expect(cursorForSelectionHit("s")).toBe("ns-resize");
+    expect(cursorForSelectionHit("e")).toBe("ew-resize");
+    expect(cursorForSelectionHit("w")).toBe("ew-resize");
+    expect(cursorForSelectionHit("move")).toBe("move");
+    expect(cursorForSelectionHit(null)).toBe("crosshair");
   });
 });

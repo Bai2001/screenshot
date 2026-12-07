@@ -6,7 +6,7 @@ import { DEFAULT_HOTKEYS, type HotkeySettings } from "../lib/hotkeys";
 import AppIcon from "./AppIcon.vue";
 
 const props = defineProps<{
-  tool: Tool;
+  tool: Tool | null;
   color: string;
   width: number;
   canUndo: boolean;
@@ -52,7 +52,8 @@ const emit = defineEmits<{
         :key="item.value"
         class="icon-btn"
         :class="{ active: props.tool === item.value }"
-        :title="item.label"
+        :aria-pressed="props.tool === item.value"
+        :title="props.tool === item.value ? `${item.label}（再次点击取消）` : item.label"
         :aria-label="item.label"
         @click="emit('pick-tool', item.value)"
       >
@@ -159,7 +160,7 @@ const emit = defineEmits<{
       </button>
     </div>
 
-    <div class="row sub-row">
+    <div v-if="props.tool !== null" class="row sub-row">
       <div class="group">
         <button
           v-for="preset in COLOR_PRESETS"
