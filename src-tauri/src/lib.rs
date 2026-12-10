@@ -292,6 +292,8 @@ pub fn run() {
                 eprintln!("初始化设置失败：{err}");
             }
 
+            std::thread::spawn(settings::migrate_and_refresh_autostart);
+
             let hotkeys = settings::read_hotkeys(&handle);
             {
                 let state = handle.state::<AppState>();

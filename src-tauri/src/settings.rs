@@ -213,11 +213,59 @@ pub fn write_theme(app: &AppHandle, theme: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
-/// 生成写入 Windows 启动注册表的命令行（去掉扩展路径前缀并用双引号包裹）。
-pub fn format_run_command(exe_path: &std::path::Path) -> String {
+const TASK_NAME: &str = "SnapPin";
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// 去掉 `\\?\` 扩展路径前缀。
+fn clean_exe_path(exe_path: &std::path::Path) -> String {
     let text = exe_path.to_string_lossy();
-    let cleaned = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    format!("\"{cleaned}\"")
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+}
+
+/// 生成「登录时以最高权限运行」的计划任务 XML。
+///
+/// 程序清单要求管理员权限（见 build.rs），写在注册表 Run 键里会被系统在登录时直接跳过；
+/// 计划任务的 HighestAvailable 可以在登录时免 UAC 提权启动。
+/// 同时关闭电池限制与执行时限，避免默认设置让任务在笔记本上不启动或被中途终止。
+pub fn build_task_xml(exe_path: &std::path::Path, user: &str) -> String {
+    let exe = clean_exe_path(exe_path);
+    let dir = std::path::Path::new(&exe)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let exe = xml_escape(&exe);
+    let dir = xml_escape(&dir);
+    let user = xml_escape(user);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>SnapPin 开机自启动</Description></RegistrationInfo>
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>{exe}</Command><WorkingDirectory>{dir}</WorkingDirectory></Exec>
+  </Actions>
+</Task>
+"#
+    )
 }
 
 #[cfg(windows)]
@@ -225,15 +273,80 @@ mod win_autostart {
     use core::ffi::c_void;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
     use std::path::Path;
+    use std::process::{Command, Output};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    // ---- 计划任务（当前实现）----
+
+    fn schtasks(args: &[&str]) -> Result<Output, String> {
+        Command::new("schtasks")
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("调用 schtasks 失败：{e}"))
+    }
+
+    pub fn is_enabled() -> Result<bool, String> {
+        Ok(schtasks(&["/Query", "/TN", super::TASK_NAME])?
+            .status
+            .success())
+    }
+
+    fn current_user() -> Result<String, String> {
+        let name = std::env::var("USERNAME").map_err(|_| "无法获取当前用户名".to_string())?;
+        Ok(match std::env::var("USERDOMAIN") {
+            Ok(domain) if !domain.is_empty() => format!("{domain}\\{name}"),
+            _ => name,
+        })
+    }
+
+    pub fn set_enabled(enabled: bool, exe_path: &Path) -> Result<(), String> {
+        if enabled {
+            let xml = super::build_task_xml(exe_path, &current_user()?);
+            // schtasks 的 /XML 要求 UTF-16LE（带 BOM）文件。
+            let mut bytes: Vec<u8> = vec![0xFF, 0xFE];
+            for unit in xml.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            let file = std::env::temp_dir().join("snappin-autostart-task.xml");
+            std::fs::write(&file, bytes).map_err(|e| format!("写入任务定义失败：{e}"))?;
+            let result = schtasks(&[
+                "/Create",
+                "/TN",
+                super::TASK_NAME,
+                "/XML",
+                &file.to_string_lossy(),
+                "/F",
+            ]);
+            let _ = std::fs::remove_file(&file);
+            let output = result?;
+            if !output.status.success() {
+                return Err(format!(
+                    "创建开机启动任务失败：{}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+        } else if is_enabled()? {
+            let output = schtasks(&["/Delete", "/TN", super::TASK_NAME, "/F"])?;
+            if !output.status.success() {
+                return Err(format!(
+                    "删除开机启动任务失败：{}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // ---- 旧版注册表 Run 键（仅用于迁移清理）----
 
     type HKEY = *mut c_void;
 
     const HKEY_CURRENT_USER: HKEY = 0x8000_0001usize as HKEY;
-    const KEY_READ: u32 = 0x20019;
     const KEY_SET_VALUE: u32 = 0x0002;
-    const REG_SZ: u32 = 1;
-    const REG_OPTION_NON_VOLATILE: u32 = 0;
     const ERROR_SUCCESS: i32 = 0;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
 
@@ -249,157 +362,45 @@ mod win_autostart {
             sam_desired: u32,
             phk_result: *mut HKEY,
         ) -> i32;
-        fn RegCreateKeyExW(
-            hkey: HKEY,
-            lp_sub_key: *const u16,
-            reserved: u32,
-            lp_class: *const u16,
-            dw_options: u32,
-            sam_desired: u32,
-            lp_security_attributes: *const c_void,
-            phk_result: *mut HKEY,
-            lpdw_disposition: *mut u32,
-        ) -> i32;
-        fn RegQueryValueExW(
-            hkey: HKEY,
-            lp_value_name: *const u16,
-            lp_reserved: *const u32,
-            lp_type: *mut u32,
-            lp_data: *mut u8,
-            lpcb_data: *mut u32,
-        ) -> i32;
-        fn RegSetValueExW(
-            hkey: HKEY,
-            lp_value_name: *const u16,
-            reserved: u32,
-            dw_type: u32,
-            lp_data: *const u8,
-            cb_data: u32,
-        ) -> i32;
         fn RegDeleteValueW(hkey: HKEY, lp_value_name: *const u16) -> i32;
         fn RegCloseKey(hkey: HKEY) -> i32;
-    }
-
-    struct RegKey(HKEY);
-
-    impl Drop for RegKey {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` 由 `RegOpenKeyExW` / `RegCreateKeyExW` 成功返回，析构时只关闭一次。
-            unsafe {
-                let _ = RegCloseKey(self.0);
-            }
-        }
     }
 
     fn to_wide(text: &str) -> Vec<u16> {
         OsStr::new(text).encode_wide().chain(Some(0)).collect()
     }
 
-    pub fn is_enabled() -> Result<bool, String> {
+    /// 删除旧版本写入的 `HKCU\...\Run\SnapPin`；不存在视作成功。返回是否真的删除了旧值。
+    pub fn remove_legacy_run_value() -> Result<bool, String> {
         let sub_key = to_wide(RUN_KEY);
         let value_name = to_wide(VALUE_NAME);
         let mut hkey: HKEY = core::ptr::null_mut();
         // SAFETY: 传入静态非空 NUL 结尾 UTF-16 字符串与有效输出指针。
-        let status =
-            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_key.as_ptr(), 0, KEY_READ, &mut hkey) };
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                sub_key.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
         if status == ERROR_FILE_NOT_FOUND {
             return Ok(false);
         }
         if status != ERROR_SUCCESS {
-            return Err(format!("读取开机启动项失败（错误码 {status}）"));
+            return Err(format!("打开旧开机启动项失败（错误码 {status}）"));
         }
-        let _guard = RegKey(hkey);
-
-        let mut value_type: u32 = 0;
-        let mut bytes_len: u32 = 0;
-        // SAFETY: `lp_data` 传空仅探测类型与字节长度，不写入缓冲区。
-        let q_status = unsafe {
-            RegQueryValueExW(
-                hkey,
-                value_name.as_ptr(),
-                core::ptr::null(),
-                &mut value_type,
-                core::ptr::null_mut(),
-                &mut bytes_len,
-            )
-        };
-        if q_status == ERROR_FILE_NOT_FOUND {
-            return Ok(false);
+        // SAFETY: `hkey` 由上面成功的 `RegOpenKeyExW` 返回，删除后关闭一次。
+        let del_status = unsafe { RegDeleteValueW(hkey, value_name.as_ptr()) };
+        // SAFETY: 同上，仅关闭一次。
+        unsafe {
+            let _ = RegCloseKey(hkey);
         }
-        if q_status != ERROR_SUCCESS {
-            return Err(format!("查询开机启动状态失败（错误码 {q_status}）"));
-        }
-        Ok(value_type == REG_SZ && bytes_len > 2)
-    }
-
-    pub fn set_enabled(enabled: bool, exe_path: &Path) -> Result<(), String> {
-        let sub_key = to_wide(RUN_KEY);
-        let value_name = to_wide(VALUE_NAME);
-        if enabled {
-            let mut hkey: HKEY = core::ptr::null_mut();
-            // SAFETY: 创建或打开 `HKCU\...\Run` 键，成功返回的句柄由 `RegKey` RAII 释放。
-            let status = unsafe {
-                RegCreateKeyExW(
-                    HKEY_CURRENT_USER,
-                    sub_key.as_ptr(),
-                    0,
-                    core::ptr::null(),
-                    REG_OPTION_NON_VOLATILE,
-                    KEY_SET_VALUE,
-                    core::ptr::null(),
-                    &mut hkey,
-                    core::ptr::null_mut(),
-                )
-            };
-            if status != ERROR_SUCCESS {
-                return Err(format!("打开开机启动项失败（错误码 {status}）"));
-            }
-            let _guard = RegKey(hkey);
-
-            let cmd = to_wide(&super::format_run_command(exe_path));
-            let byte_len = u32::try_from(cmd.len() * 2).map_err(|_| "路径过长".to_string())?;
-            // SAFETY: `cmd` 包含结尾 NUL 的 UTF-16LE 序列，长度精确为 `byte_len` 字节。
-            let set_status = unsafe {
-                RegSetValueExW(
-                    hkey,
-                    value_name.as_ptr(),
-                    0,
-                    REG_SZ,
-                    cmd.as_ptr() as *const u8,
-                    byte_len,
-                )
-            };
-            if set_status != ERROR_SUCCESS {
-                return Err(format!("写入开机启动项失败（错误码 {set_status}）"));
-            }
-            Ok(())
-        } else {
-            let mut hkey: HKEY = core::ptr::null_mut();
-            // SAFETY: 打开 `HKCU\...\Run` 键以便删除自启动值。
-            let status = unsafe {
-                RegOpenKeyExW(
-                    HKEY_CURRENT_USER,
-                    sub_key.as_ptr(),
-                    0,
-                    KEY_SET_VALUE,
-                    &mut hkey,
-                )
-            };
-            if status == ERROR_FILE_NOT_FOUND {
-                return Ok(());
-            }
-            if status != ERROR_SUCCESS {
-                return Err(format!("打开开机启动项失败（错误码 {status}）"));
-            }
-            let _guard = RegKey(hkey);
-
-            // SAFETY: 删除 `SnapPin` 值，不存在时视作已关闭。
-            let del_status = unsafe { RegDeleteValueW(hkey, value_name.as_ptr()) };
-            if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND {
-                Ok(())
-            } else {
-                Err(format!("关闭开机启动项失败（错误码 {del_status}）"))
-            }
+        match del_status {
+            ERROR_SUCCESS => Ok(true),
+            ERROR_FILE_NOT_FOUND => Ok(false),
+            other => Err(format!("清理旧开机启动项失败（错误码 {other}）")),
         }
     }
 }
@@ -420,12 +421,32 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
     {
         let exe = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败：{e}"))?;
         win_autostart::set_enabled(enabled, &exe)?;
+        // 无论开关方向，旧版 Run 键都不再需要。
+        let _ = win_autostart::remove_legacy_run_value();
         Ok(enabled)
     }
     #[cfg(not(windows))]
     {
         let _ = enabled;
         Err("当前系统暂不支持开机自启动设置".to_string())
+    }
+}
+
+/// 启动时调用：把旧版注册表自启迁移为计划任务，并刷新任务里记录的程序路径
+/// （程序被移动或重装到新目录后，旧路径会让自启静默失效）。
+pub fn migrate_and_refresh_autostart() {
+    #[cfg(windows)]
+    {
+        let had_legacy = win_autostart::remove_legacy_run_value().unwrap_or_else(|e| {
+            eprintln!("{e}");
+            false
+        });
+        let enabled = win_autostart::is_enabled().unwrap_or(false);
+        if had_legacy || enabled {
+            if let Err(err) = set_autostart_enabled(true) {
+                eprintln!("刷新开机自启动失败：{err}");
+            }
+        }
     }
 }
 
@@ -566,17 +587,18 @@ mod tests {
     }
 
     #[test]
-    fn format_run_command_quotes_and_strips_verbatim_prefix() {
-        assert_eq!(
-            format_run_command(std::path::Path::new(
-                r"\\?\C:\Program Files\SnapPin\SnapPin.exe"
-            )),
-            r#""C:\Program Files\SnapPin\SnapPin.exe""#
+    fn build_task_xml_strips_prefix_escapes_and_runs_highest() {
+        let xml = build_task_xml(
+            std::path::Path::new(r"\\?\C:\Program Files\Snap&Pin\SnapPin.exe"),
+            r"PC\用户",
         );
-        assert_eq!(
-            format_run_command(std::path::Path::new(r"D:\工具\截图\SnapPin.exe")),
-            r#""D:\工具\截图\SnapPin.exe""#
+        assert!(xml.contains(r"<Command>C:\Program Files\Snap&amp;Pin\SnapPin.exe</Command>"));
+        assert!(
+            xml.contains(r"<WorkingDirectory>C:\Program Files\Snap&amp;Pin</WorkingDirectory>")
         );
+        assert!(xml.contains(r"<UserId>PC\用户</UserId>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
     }
 
     #[test]
